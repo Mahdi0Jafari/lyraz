@@ -1,0 +1,78 @@
+# Coolify deployment for Lyraz (lyraz.ir).
+# docker-compose.yml (code bind-mount, host ports 58291/4416) stays untouched for local use.
+# In Coolify: Docker Compose Location = /docker-compose.coolify.yml
+# Domains are set in Coolify UI on the web service (port 5000): https://lyraz.ir,https://www.lyraz.ir
+# Persistent data (SQLite DBs, cookies, download cache) lives in the shared lyraz_instance volume.
+
+x-lyraz-env: &lyraz-env
+  SECRET_KEY: ${SECRET_KEY}
+  BOT_TOKEN: ${BOT_TOKEN}
+  BOT_USERNAME: ${BOT_USERNAME}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+  BASE_URL: ${BASE_URL}
+  DB_NAME: ${DB_NAME}
+  STORAGE_CHANNEL_ID: ${STORAGE_CHANNEL_ID}
+  AUDIO_QUALITY: ${AUDIO_QUALITY}
+  ADMIN_TELEGRAM_ID: ${ADMIN_TELEGRAM_ID}
+  MANDATORY_CHANNELS: ${MANDATORY_CHANNELS}
+  SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID}
+  SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET}
+
+x-lyraz-volumes: &lyraz-volumes
+  - lyraz_instance:/app/instance
+  - lyraz_logs:/app/logs
+
+services:
+  web:
+    build: .
+    restart: always
+    command: gunicorn --worker-class gevent --workers 1 --threads 100 --bind 0.0.0.0:5000 app:app
+    environment: *lyraz-env
+    volumes: *lyraz-volumes
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 300M
+
+  bot:
+    build: .
+    restart: always
+    command: python bot_runner.py
+    environment: *lyraz-env
+    volumes: *lyraz-volumes
+    depends_on:
+      - web
+    deploy:
+      resources:
+        limits:
+          cpus: '0.3'
+          memory: 300M
+
+  worker:
+    build: .
+    restart: always
+    command: nice -n 19 python worker.py
+    environment: *lyraz-env
+    volumes: *lyraz-volumes
+    depends_on:
+      - web
+    deploy:
+      resources:
+        limits:
+          cpus: '0.8'
+          memory: 600M
+
+  # YouTube PO token provider; reached internally as http://pot:4416 (no host port).
+  pot:
+    image: brainicism/bgutil-ytdlp-pot-provider
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.4'
+          memory: 260M
+
+volumes:
+  lyraz_instance:
+  lyraz_logs:
