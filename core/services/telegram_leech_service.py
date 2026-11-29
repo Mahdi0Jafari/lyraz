@@ -3,8 +3,7 @@
 Lyraz Telegram Cloud Leech Service.
 Supports direct MTProto web authentication via Admin Panel, dynamic StringSession
 storage in SQLite settings table, and source-specific bot pools:
-Spotify -> @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot
-  (@deezload2bot removed: live chats showed it returning unrelated audiobook MP3s)
+Spotify -> @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, @deezload2bot
 YouTube -> @MusicsHuntersbot only (live-tested; the others refuse YT links).
 Relay target is always Config.LEECH_RELAY_BOT_USERNAME (LyrazBot), never local BOT_USERNAME.
 """
@@ -65,11 +64,12 @@ class TelegramLeechService:
     # - MusicsHuntersbot: works for YT + Spotify, but rate-limits heavy Spotify use
     # - SpotSeekBot: Spotify only; often "not available yet"
     # - DeezerMusicBot: mostly premium paywall now
-    # - deezload2bot: DROPPED — returned wrong unrelated audiobook files for Spotify IDs
+    # - deezload2bot: Spotify fallback via inline button
     BOT_POOL = (
         ("@MusicsHuntersbot", False),
         ("@SpotSeekBot", False),
         ("@DeezerMusicBot", False),
+        ("@deezload2bot", True),
     )
     # Live-tested: only MusicsHuntersbot returns an audio file for a raw YouTube URL.
     YOUTUBE_BOT_POOL = (
@@ -82,6 +82,9 @@ class TelegramLeechService:
     LEECH_FAST_SECONDS = 12
     LEECH_SLOW_SECONDS = 25
     LEECH_POLL_SECONDS = 0.35
+    # Avoid fanning one track to all bots in a burst.
+    MAX_SPOTIFY_BOT_ATTEMPTS = 2
+    RATE_LIMIT_COOLDOWN_SECONDS = 15 * 60
     # A track the bots already answered empty is not asked again.
     # Transient failures wait this long before another background attempt.
     LEECH_COOLDOWN_SECONDS = 6 * 60 * 60
@@ -93,6 +96,7 @@ class TelegramLeechService:
     _bot_entity = None
     _bot_entity_handle = None
     _is_user_busy = False
+    _bot_rate_limit_until = {}
 
     @classmethod
     def _get_lock(cls):
@@ -449,6 +453,15 @@ class TelegramLeechService:
         return cls.BOT_POOL
 
     @classmethod
+    def _bot_is_cooled(cls, bot_handle):
+        until = cls._bot_rate_limit_until.get(bot_handle, 0)
+        return until > time.time()
+
+    @classmethod
+    def _mark_bot_rate_limited(cls, bot_handle):
+        cls._bot_rate_limit_until[bot_handle] = time.time() + cls.RATE_LIMIT_COOLDOWN_SECONDS
+
+    @classmethod
     async def leech_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None):
         """
         Cloud-fetch a track from a Spotify or YouTube link via the Telegram bot pool,
@@ -529,10 +542,22 @@ class TelegramLeechService:
                                 return "rejected"
                     return "silence"
 
+                # Keep failover controlled: each Spotify track hits at most N bots.
+                attempt_cap = 1 if youtube_id else cls.MAX_SPOTIFY_BOT_ATTEMPTS
+                attempts = 0
                 for bot_handle, click_button in bot_pool:
+                    if attempts >= attempt_cap:
+                        break
+                    if cls._bot_is_cooled(bot_handle):
+                        outcomes.append("cooled")
+                        logger.info(f"[LeechEngine] Skipping {bot_handle}; still in cooldown window.")
+                        continue
+                    attempts += 1
                     outcome = await _take_audio(bot_handle, click_button)
                     if outcome == "audio":
                         break
+                    if outcome == "rate_limited":
+                        cls._mark_bot_rate_limited(bot_handle)
                     outcomes.append(outcome)
                     logger.warning(f"[LeechEngine] {bot_handle} returned {outcome}.")
 
