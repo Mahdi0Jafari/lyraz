@@ -18,6 +18,11 @@ class Config:
     # --- 2. تنظیمات تلگرام (Telegram Interface) ---
     BOT_TOKEN = os.getenv('BOT_TOKEN')
     BOT_USERNAME = os.getenv('BOT_USERNAME', 'Lyrazbot')
+    # Cloud-leech must always relay into the production Lyraz bot — never a local/dev
+    # BOT_USERNAME (e.g. NinjaTradebot) or the file lands on the wrong bot and times out.
+    LEECH_RELAY_BOT_USERNAME = (
+        os.getenv('LEECH_RELAY_BOT_USERNAME') or 'LyrazBot'
+    ).lstrip('@')
     
     # آیدی کانال آرشیو موزیک (باید با -100 شروع شود)
     STORAGE_CHANNEL_ID = os.getenv('STORAGE_CHANNEL_ID')

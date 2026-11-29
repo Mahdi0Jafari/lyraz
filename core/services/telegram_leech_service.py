@@ -3,8 +3,10 @@
 Lyraz Telegram Cloud Leech Service.
 Supports direct MTProto web authentication via Admin Panel, dynamic StringSession
 storage in SQLite settings table, and source-specific bot pools:
-Spotify -> @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, @deezload2bot.
+Spotify -> @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot
+  (@deezload2bot removed: live chats showed it returning unrelated audiobook MP3s)
 YouTube -> @MusicsHuntersbot only (live-tested; the others refuse YT links).
+Relay target is always Config.LEECH_RELAY_BOT_USERNAME (LyrazBot), never local BOT_USERNAME.
 """
 
 import os
@@ -39,6 +41,13 @@ _NOT_FOUND_RE = re.compile(
     r"پیدا نشد|موجود نیست|در دسترس نیست)",
     re.IGNORECASE,
 )
+# MusicsHuntersbot throttles heavy Spotify use; switch bots instead of marking a miss.
+_RATE_LIMIT_RE = re.compile(
+    r"(many (spotify )?links recently|send a link from another service|"
+    r"too many requests|slow down|flood|rate limit|try again later|"
+    r"لطفا.? کمی صبر|تعداد درخواست)",
+    re.IGNORECASE,
+)
 _PROGRESS_RE = re.compile(
     r"^(searching|processing|please wait|one moment|در حال|لحظ)",
     re.IGNORECASE,
@@ -51,12 +60,16 @@ _YT_ID_RE = re.compile(
 _SPOTIFY_TRACK_RE = re.compile(r"track/([a-zA-Z0-9]+)")
 
 class TelegramLeechService:
-    # handle, click the first inline button (only deezload answers that way)
+    # handle, click_first_inline_button
+    # Live-checked 2026-11-29:
+    # - MusicsHuntersbot: works for YT + Spotify, but rate-limits heavy Spotify use
+    # - SpotSeekBot: Spotify only; often "not available yet"
+    # - DeezerMusicBot: mostly premium paywall now
+    # - deezload2bot: DROPPED — returned wrong unrelated audiobook files for Spotify IDs
     BOT_POOL = (
         ("@MusicsHuntersbot", False),
         ("@SpotSeekBot", False),
         ("@DeezerMusicBot", False),
-        ("@deezload2bot", True),
     )
     # Live-tested: only MusicsHuntersbot returns an audio file for a raw YouTube URL.
     YOUTUBE_BOT_POOL = (
@@ -66,8 +79,8 @@ class TelegramLeechService:
     BACKUP_BOT = BOT_POOL[1][0]
     # First pass is long enough for a cached file. A fully silent pass gets
     # one later retry with the longer window, for an uncached fetch or a blip.
-    LEECH_FAST_SECONDS = 8
-    LEECH_SLOW_SECONDS = 20
+    LEECH_FAST_SECONDS = 12
+    LEECH_SLOW_SECONDS = 25
     LEECH_POLL_SECONDS = 0.35
     # A track the bots already answered empty is not asked again.
     # Transient failures wait this long before another background attempt.
@@ -78,6 +91,7 @@ class TelegramLeechService:
     _loop_locks = {}
     _loop_leech_locks = {}
     _bot_entity = None
+    _bot_entity_handle = None
     _is_user_busy = False
 
     @classmethod
@@ -478,16 +492,24 @@ class TelegramLeechService:
                 async def _take_audio(bot_handle, click_button):
                     nonlocal audio_msg, used_bot
                     logger.info(f"[LeechEngine] Querying {bot_handle} for {media_url} ({window:.0f}s)...")
-                    sent_req = await client.send_message(bot_handle, media_url)
+                    # Disable link preview — YT/Spotify previews attach huge video docs and confuse polling.
+                    sent_req = await client.send_message(bot_handle, media_url, link_preview=False)
                     for _ in range(steps):
                         await asyncio.sleep(cls.LEECH_POLL_SECONDS)
-                        recent = await client.get_messages(bot_handle, limit=5)
+                        recent = await client.get_messages(bot_handle, limit=8)
                         for m in recent:
                             if m.id <= sent_req.id or m.out:
                                 continue
                             text = m.message or ""
                             if m.document or m.audio:
-                                if cls._audio_matches(m, title, artist):
+                                mime = getattr(m.document or m.audio, "mime_type", "") or ""
+                                # Ignore non-audio documents (webpage leftover, images, etc.)
+                                if m.document and not m.audio and not mime.startswith("audio"):
+                                    continue
+                                # Exact YouTube URL → trust the file; Spotify keeps tag matching
+                                # so a wrong bot file (e.g. old deezload audiobooks) is rejected.
+                                accept = bool(youtube_id) or cls._audio_matches(m, title, artist)
+                                if accept:
                                     audio_msg = m
                                     used_bot = bot_handle
                                     return "audio"
@@ -499,6 +521,9 @@ class TelegramLeechService:
                                 except Exception:
                                     pass
                                 continue
+                            if text and _RATE_LIMIT_RE.search(text):
+                                logger.warning(f"[LeechEngine] {bot_handle} rate-limited: {text[:120]}")
+                                return "rate_limited"
                             if text and not _PROGRESS_RE.search(text.strip()):
                                 # A text reply that is not a progress ack is the bot's answer.
                                 return "rejected"
@@ -512,6 +537,8 @@ class TelegramLeechService:
                     logger.warning(f"[LeechEngine] {bot_handle} returned {outcome}.")
 
                 if not audio_msg or not (audio_msg.document or audio_msg.audio):
+                    if outcomes and any(item == "rate_limited" for item in outcomes):
+                        return False, "Telegram bots rate-limited; try again later."
                     if outcomes and all(item == "rejected" for item in outcomes):
                         return False, "No audio file received from Telegram bots."
                     return False, "Telegram bots stayed silent."
@@ -530,9 +557,12 @@ class TelegramLeechService:
                         duration = attr.duration
 
                 # 4. Pure Telegram Cloud relay to official Lyraz Bot (Zero Server Bandwidth)
-                bot_handle = (Config.BOT_USERNAME or 'LyrazBot').lstrip('@')
-                if not cls._bot_entity:
+                # NEVER use Config.BOT_USERNAME here — local/dev .env often points at another bot.
+                bot_handle = getattr(Config, "LEECH_RELAY_BOT_USERNAME", None) or "LyrazBot"
+                bot_handle = str(bot_handle).lstrip("@")
+                if not cls._bot_entity or cls._bot_entity_handle != bot_handle:
                     cls._bot_entity = await client.get_entity(bot_handle)
+                    cls._bot_entity_handle = bot_handle
                 bot_entity = cls._bot_entity
                 # caption: #cloud_leech <spotify_id|none> <channel> [yt:<youtube_id>]
                 relay_caption = f"#cloud_leech {spotify_id or 'none'} {dest_channel}"
@@ -554,7 +584,7 @@ class TelegramLeechService:
             # 5. Wait for official Bot to copy audio to storage channel & save in SQLite
             # YouTube/m4a document handling can need a bit longer than Spotify mp3.
             found_track = None
-            wait_loops = 80 if youtube_id and not spotify_id else 50  # up to 12s / 7.5s
+            wait_loops = 100 if youtube_id and not spotify_id else 60  # up to 15s / 9s
             for _ in range(wait_loops):
                 await asyncio.sleep(0.15)
                 with sqlite3.connect(Config.DATABASE_URI) as conn:
@@ -611,6 +641,7 @@ class TelegramLeechService:
                 pass
             cls._active_client = None
             cls._bot_entity = None
+            cls._bot_entity_handle = None
             return False, f"Cloud leech error: {str(e)}"
         finally:
             cls._is_user_busy = False
@@ -746,6 +777,7 @@ class TelegramLeechService:
         definitive = "No audio file received" in reason
         silent = "stayed silent" in reason
         relay_timeout = "Timed out waiting for official Lyraz Bot" in reason
+        rate_limited = "rate-limited" in reason.lower()
         now = int(time.time())
         logged_miss = False
         logged_giveup = False
@@ -755,7 +787,10 @@ class TelegramLeechService:
                     prev = prev or ""
                     if "[leech_miss]" in prev or "[leech_gave_up]" in prev:
                         continue
-                    if definitive:
+                    if rate_limited:
+                        # Soft cooldown only — do not permanently burn the track.
+                        msg = f"{reason} [leech_at:{now}]"
+                    elif definitive:
                         msg = "No audio file received from Telegram bots. [leech_miss]"
                         if not logged_miss:
                             logger.info(
