@@ -1071,39 +1071,28 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
         logger.info("Database empty on batch start. Running fast Vault Auto-Sync from channel...")
         await sync_vault_from_channel(local_bot)
 
-    # ۲. صف تحویل ترتیبی (Order-Preserved Delivery Queue)
-    ready_to_deliver = {}
-    delivery_signal = asyncio.Event()
-    next_deliver_index = 0
-    all_workers_finished = False
+    # ۲. صف تحویل لحظه‌ای (Ready-First Delivery Queue)
+    # ترک‌ها به محض آماده شدن ارسال می‌شوند تا ابتدای پخش پشت ترک‌های کند صف گیر نکند.
+    delivery_queue = asyncio.Queue()
 
     async def delivery_consumer():
-        nonlocal next_deliver_index
-        while next_deliver_index < total:
-            if next_deliver_index in ready_to_deliver:
-                item = ready_to_deliver[next_deliver_index]
-                if item is not None:
-                    track_row, t_title, t_artist, t_caption, t_markup = item
-                    try:
-                        await deliver_audio_safe(
-                            local_bot=local_bot, chat_id=chat_id, track_row=track_row,
-                            title=t_title, artist=t_artist, user_caption=t_caption,
-                            reply_markup=t_markup
-                        )
-                        await asyncio.sleep(0.8)
-                    except Exception as e:
-                        logger.error(f"Sequential delivery error on track {next_deliver_index}: {e}")
-                next_deliver_index += 1
-            else:
-                if all_workers_finished:
-                    # اگر تمام دانلودها تمام شده بود و این ایندکس در دیکشنری نبود، رد شویم
-                    next_deliver_index += 1
-                    continue
-                delivery_signal.clear()
-                try:
-                    await asyncio.wait_for(delivery_signal.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
+        while True:
+            item = await delivery_queue.get()
+            if item is None:
+                delivery_queue.task_done()
+                break
+            track_row, t_title, t_artist, t_caption, t_markup = item
+            try:
+                await deliver_audio_safe(
+                    local_bot=local_bot, chat_id=chat_id, track_row=track_row,
+                    title=t_title, artist=t_artist, user_caption=t_caption,
+                    reply_markup=t_markup
+                )
+                await asyncio.sleep(0.8)
+            except Exception as e:
+                logger.error(f"Ready-first delivery error: {e}")
+            finally:
+                delivery_queue.task_done()
 
     consumer_task = asyncio.create_task(delivery_consumer())
 
@@ -1165,8 +1154,6 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                         async with state_lock:
                             failed_count += 1
                             processed_count += 1
-                        ready_to_deliver[idx] = None
-                        delivery_signal.set()
                         return False
 
                     def check_cache():
@@ -1243,8 +1230,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
 
                     hub_link = f"[{d_name}]({hub_url})" if session_token else ""
                     user_caption = f"🎧 *{title}*\n👤 {artist}" + (f"\n📡 Added to: {hub_link}" if session_token else "")
-                    ready_to_deliver[idx] = (cached, title, artist, user_caption, reply_markup)
-                    delivery_signal.set()
+                    await delivery_queue.put((cached, title, artist, user_caption, reply_markup))
 
                     await process_auto_broadcast(local_bot, cached['file_id'], title, artist, user_first_name)
                     async with state_lock:
@@ -1255,16 +1241,13 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                 else:
                     result = await _async_logic(vid, title, artist, user_id, user_first_name, session_token, chat_id, message_id=message_id, quality=quality, is_batch=True, duration=track_duration, spotify_url=sp_url)
                     if result and isinstance(result, tuple):
-                        ready_to_deliver[idx] = result
-                        delivery_signal.set()
+                        await delivery_queue.put(result)
                         async with state_lock:
                             success_count += 1
                             processed_count += 1
                         await update_progress_safe(title)
                         return True
                     else:
-                        ready_to_deliver[idx] = None
-                        delivery_signal.set()
                         async with state_lock:
                             failed_count += 1
                             processed_count += 1
@@ -1273,8 +1256,6 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
 
             except Exception as e:
                 logger.error(f"Error processing track {title}: {e}")
-                ready_to_deliver[idx] = None
-                delivery_signal.set()
                 async with state_lock:
                     failed_count += 1
                     processed_count += 1
@@ -1299,12 +1280,11 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
             except Exception as e:
                 logger.warning(f"Could not send cover photo: {e}")
 
-        # اجرای موازی تا ۵ ترک همزمان با حفظ ترتیب تحویل
+        # اجرای موازی تا ۵ ترک همزمان با ارسال لحظه‌ای ترک‌های آماده
         tasks = [process_single_batch_track(idx, t) for idx, t in enumerate(tracks)]
         await asyncio.gather(*tasks, return_exceptions=True)
-
-        all_workers_finished = True
-        delivery_signal.set()
+        await delivery_queue.join()
+        await delivery_queue.put(None)
         await consumer_task
 
         # پایان دانلود: آنپین کردن پیام پیشرفت از بالای صفحه چت
