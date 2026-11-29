@@ -707,7 +707,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                         if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
                             logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' via Telegram userbot ({spotify_url})...")
                             leech_ok, leech_track_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
-                                spotify_url, target_channel_id=target_channel_id
+                                spotify_url, target_channel_id=target_channel_id, title=final_title, artist=final_artist
                             )
                             if leech_ok:
                                 logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'! Bypassing YouTube download completely.")

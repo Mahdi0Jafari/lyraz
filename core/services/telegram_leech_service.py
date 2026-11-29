@@ -35,10 +35,17 @@ _LEECH_TRIES_RE = re.compile(r"\[leech_tries:(\d+)\]")
 _LEECH_SILENT_RE = re.compile(r"\[leech_silent:(\d+)\]")
 _NOT_FOUND_RE = re.compile(
     r"(not found|couldn.?t find|cannot find|can.?t find|unavailable|no results|"
-    r"invalid link|nothing found|doesn.?t exist|not available|"
+    r"invalid link|nothing found|doesn.?t exist|not available|try again|"
+    r"premium user|only for premium|/donate|"
     r"پیدا نشد|موجود نیست|در دسترس نیست)",
     re.IGNORECASE,
 )
+_PROGRESS_RE = re.compile(
+    r"^(searching|processing|please wait|one moment|در حال|لحظ)",
+    re.IGNORECASE,
+)
+_TOKEN_RE = re.compile(r"[a-z0-9]{4,}")
+_TOKEN_STOP = {"feat", "featuring", "with", "from", "this", "that", "track", "official", "audio", "video"}
 
 class TelegramLeechService:
     # handle, click the first inline button (only deezload answers that way)
@@ -373,8 +380,32 @@ class TelegramLeechService:
 
         return None, None
 
+    @staticmethod
+    def _name_tokens(text):
+        return {token for token in _TOKEN_RE.findall((text or "").lower()) if token not in _TOKEN_STOP}
+
     @classmethod
-    async def leech_track(cls, spotify_url, target_channel_id=None):
+    def _audio_matches(cls, message, title, artist):
+        """A file counts only when its tags share a word with the track we asked for."""
+        expected = cls._name_tokens(title) | cls._name_tokens(artist)
+        if not expected:
+            return True
+        doc = message.document or message.audio
+        pieces = [message.message or ""]
+        for attr in getattr(doc, "attributes", []) or []:
+            for key in ("title", "performer", "file_name"):
+                value = getattr(attr, key, None)
+                if value:
+                    pieces.append(str(value))
+        found = set()
+        for piece in pieces:
+            found |= cls._name_tokens(piece)
+        if not found:
+            return True
+        return bool(expected & found)
+
+    @classmethod
+    async def leech_track(cls, spotify_url, target_channel_id=None, title=None, artist=None):
         """
         واکشی ابری قطعه موزیک با لینک اسپاتیفای و کپی مستقیم در کانال استوریج تلگرام
         بدون دانلود فیزیکی روی سرور یا مصرف پهنای باند.
@@ -419,16 +450,22 @@ class TelegramLeechService:
                         for m in recent:
                             if m.id <= sent_req.id or m.out:
                                 continue
+                            text = m.message or ""
                             if m.document or m.audio:
-                                audio_msg = m
-                                used_bot = bot_handle
-                                return "audio"
-                            if click_button and m.buttons:
+                                if cls._audio_matches(m, title, artist):
+                                    audio_msg = m
+                                    used_bot = bot_handle
+                                    return "audio"
+                                logger.info(f"[LeechEngine] {bot_handle} sent unrelated audio for '{title}'.")
+                                return "rejected"
+                            if click_button and m.buttons and not _NOT_FOUND_RE.search(text):
                                 try:
                                     await m.click(0, 0)
                                 except Exception:
                                     pass
-                            elif _NOT_FOUND_RE.search(m.message or ""):
+                                continue
+                            if text and not _PROGRESS_RE.search(text.strip()):
+                                # A text reply that is not a progress ack is the bot's answer.
                                 return "rejected"
                     return "silence"
 
@@ -566,7 +603,7 @@ class TelegramLeechService:
             logger.info(f"[LeechEngine] Duplicate resolved from vault via {match_type}: '{existing['title']}' (Storage Msg: {existing['storage_message_id']})")
             return True, existing, "cached"
 
-        ok, res = await cls.leech_track(spotify_url, target_channel_id)
+        ok, res = await cls.leech_track(spotify_url, target_channel_id, title=title, artist=artist)
         if not ok:
             cls._stamp_leech_result(spotify_url, res)
             return False, res, "leech_failed"
