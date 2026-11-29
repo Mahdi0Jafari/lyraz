@@ -3,7 +3,7 @@
 Lyraz Telegram Cloud Leech Service.
 Supports direct MTProto web authentication via Admin Panel, dynamic StringSession
 storage in SQLite settings table, and source-specific bot pools:
-Spotify -> @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, @deezload2bot
+Spotify -> @MusicsHuntersbot, @SpotSeekBot, @deezload2bot, @DeezerMusicBot
 YouTube -> @MusicsHuntersbot only (live-tested; the others refuse YT links).
 Relay target is always Config.LEECH_RELAY_BOT_USERNAME (LyrazBot), never local BOT_USERNAME.
 """
@@ -63,13 +63,13 @@ class TelegramLeechService:
     # Live-checked 2026-11-29:
     # - MusicsHuntersbot: works for YT + Spotify, but rate-limits heavy Spotify use
     # - SpotSeekBot: Spotify only; often "not available yet"
-    # - DeezerMusicBot: mostly premium paywall now
     # - deezload2bot: Spotify fallback via inline button
+    # - DeezerMusicBot: mostly premium/paywall now, keep as final fallback
     BOT_POOL = (
         ("@MusicsHuntersbot", False),
         ("@SpotSeekBot", False),
-        ("@DeezerMusicBot", False),
         ("@deezload2bot", True),
+        ("@DeezerMusicBot", False),
     )
     # Live-tested: only MusicsHuntersbot returns an audio file for a raw YouTube URL.
     YOUTUBE_BOT_POOL = (
@@ -84,6 +84,8 @@ class TelegramLeechService:
     LEECH_POLL_SECONDS = 0.35
     # Avoid fanning one track to all bots in a burst.
     MAX_SPOTIFY_BOT_ATTEMPTS = 2
+    # If early attempts fail without a definitive miss, allow one extra fallback bot.
+    MAX_SPOTIFY_FALLBACK_ATTEMPTS = 3
     RATE_LIMIT_COOLDOWN_SECONDS = 15 * 60
     # A track the bots already answered empty is not asked again.
     # Transient failures wait this long before another background attempt.
@@ -542,12 +544,23 @@ class TelegramLeechService:
                                 return "rejected"
                     return "silence"
 
-                # Keep failover controlled: each Spotify track hits at most N bots.
+                # Keep failover controlled: avoid blasting all bots, but allow an extra
+                # fallback attempt when early bots are inconclusive.
                 attempt_cap = 1 if youtube_id else cls.MAX_SPOTIFY_BOT_ATTEMPTS
+                fallback_cap = 1 if youtube_id else min(len(bot_pool), cls.MAX_SPOTIFY_FALLBACK_ATTEMPTS)
                 attempts = 0
                 for bot_handle, click_button in bot_pool:
                     if attempts >= attempt_cap:
-                        break
+                        if youtube_id or attempt_cap >= fallback_cap:
+                            break
+                        inconclusive = all(item in ("rejected", "silence", "cooled") for item in outcomes) if outcomes else False
+                        saw_rate_limit = any(item == "rate_limited" for item in outcomes)
+                        # Escalate to one extra bot only when the first window did not
+                        # produce a clear permanent miss and did not hit active throttling.
+                        if inconclusive and not saw_rate_limit:
+                            attempt_cap = fallback_cap
+                        else:
+                            break
                     if cls._bot_is_cooled(bot_handle):
                         outcomes.append("cooled")
                         logger.info(f"[LeechEngine] Skipping {bot_handle}; still in cooldown window.")
