@@ -51,6 +51,9 @@ _PROGRESS_RE = re.compile(
     r"^(searching|processing|please wait|one moment|در حال|لحظ)",
     re.IGNORECASE,
 )
+# Some bots (deezload) send a track card first and the audio a moment later.
+# That card is not a miss; abandoning it drops a file that is about to arrive.
+_AWAIT_FILE_RE = re.compile(r"(🎧\s*track:|👤\s*artist:)", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9]{4,}")
 _TOKEN_STOP = {"feat", "featuring", "with", "from", "this", "that", "track", "official", "audio", "video"}
 _YT_ID_RE = re.compile(
@@ -99,6 +102,9 @@ class TelegramLeechService:
     _bot_entity_handle = None
     _is_user_busy = False
     _bot_rate_limit_until = {}
+    # After one bot actually returns audio, keep using it for the rest of a burst
+    # instead of walking the whole pool again for every playlist track.
+    _sticky_spotify_bot = None
 
     @classmethod
     def _get_lock(cls):
@@ -452,7 +458,11 @@ class TelegramLeechService:
     def _bot_pool_for(cls, media_url, youtube_id=None):
         if youtube_id or cls.parse_youtube_id(media_url):
             return cls.YOUTUBE_BOT_POOL
-        return cls.BOT_POOL
+        pool = list(cls.BOT_POOL)
+        sticky = cls._sticky_spotify_bot
+        if sticky:
+            pool.sort(key=lambda item: 0 if item[0] == sticky else 1)
+        return tuple(pool)
 
     @classmethod
     def _bot_is_cooled(cls, bot_handle):
@@ -539,6 +549,9 @@ class TelegramLeechService:
                             if text and _RATE_LIMIT_RE.search(text):
                                 logger.warning(f"[LeechEngine] {bot_handle} rate-limited: {text[:120]}")
                                 return "rate_limited"
+                            if text and _AWAIT_FILE_RE.search(text) and not _NOT_FOUND_RE.search(text):
+                                # Track card arrived; the audio document usually follows it.
+                                continue
                             if text and not _PROGRESS_RE.search(text.strip()):
                                 # A text reply that is not a progress ack is the bot's answer.
                                 return "rejected"
@@ -568,9 +581,13 @@ class TelegramLeechService:
                     attempts += 1
                     outcome = await _take_audio(bot_handle, click_button)
                     if outcome == "audio":
+                        if not youtube_id:
+                            cls._sticky_spotify_bot = bot_handle
                         break
                     if outcome == "rate_limited":
                         cls._mark_bot_rate_limited(bot_handle)
+                        if cls._sticky_spotify_bot == bot_handle:
+                            cls._sticky_spotify_bot = None
                     outcomes.append(outcome)
                     logger.warning(f"[LeechEngine] {bot_handle} returned {outcome}.")
 

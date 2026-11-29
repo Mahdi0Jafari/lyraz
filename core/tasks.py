@@ -1096,6 +1096,98 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
 
     consumer_task = asyncio.create_task(delivery_consumer())
 
+    async def ship_cached_track(cached, title, artist):
+        """Queue one resolved track for immediate send."""
+        cached = dict(cached)
+        d_name = "Hub"
+        reply_markup = None
+        hub_url = ""
+
+        track_db_id = cached.get('id') if isinstance(cached, dict) else None
+        if not track_db_id and cached.get('storage_message_id'):
+            try:
+                with sqlite3.connect(Config.DATABASE_URI) as conn:
+                    row = conn.execute(
+                        "SELECT id FROM tracks WHERE storage_message_id = ? LIMIT 1",
+                        (cached['storage_message_id'],),
+                    ).fetchone()
+                    if row:
+                        track_db_id = row[0]
+            except Exception:
+                pass
+
+        if user_id and track_db_id:
+            from core.services.bot.database import log_user_download
+            await asyncio.to_thread(log_user_download, user_id, track_db_id, 'spotify_playlist', user_first_name)
+
+        if session_token and track_db_id:
+            def update_hub():
+                with sqlite3.connect(Config.DATABASE_URI) as conn:
+                    conn.row_factory = sqlite3.Row
+                    res = conn.execute("SELECT device_name, admin_id FROM sessions WHERE token=?", (session_token,)).fetchone()
+                    d_n = res['device_name'] if res and res['device_name'] else f"Hub-{session_token[:4]}"
+                    h_admin_id = res['admin_id'] if res else None
+                int_uid = get_user_id(user_id)
+                safe_owner = h_admin_id if h_admin_id else int_uid
+                bot_db_exec(
+                    "INSERT INTO playlist_items (owner_id, track_id, added_by, session_token) VALUES (?, ?, ?, ?)",
+                    (safe_owner, track_db_id, int_uid, session_token),
+                )
+                return d_n
+
+            d_name = await asyncio.to_thread(update_hub)
+            base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
+            hub_url = f"{base_url}/live/{session_token}"
+            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Open Player", url=hub_url)]])
+            notify_web_bridge({
+                'type': 'new_track', 'title': title, 'performer': artist,
+                'file_unique_id': cached.get('file_unique_id'), 'duration': cached.get('duration'),
+                'added_by': user_first_name, 'session_token': session_token,
+                'sync_timestamp': time.time()
+            })
+
+        hub_link = f"[{d_name}]({hub_url})" if hub_url else ""
+        user_caption = f"🎧 *{title}*\n👤 {artist}" + (f"\n📡 Added to: {hub_link}" if hub_link else "")
+        await delivery_queue.put((cached, title, artist, user_caption, reply_markup))
+        if cached.get('file_id'):
+            asyncio.create_task(process_auto_broadcast(local_bot, cached['file_id'], title, artist, user_first_name))
+
+    already_shipped = set()
+
+    def prefetch_vault(spotify_ids):
+        if not spotify_ids:
+            return {}
+        placeholders = ",".join("?" for _ in spotify_ids)
+        with sqlite3.connect(Config.DATABASE_URI) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                f"""
+                SELECT * FROM tracks
+                WHERE spotify_id IN ({placeholders})
+                  AND storage_message_id IS NOT NULL
+                  AND file_id IS NOT NULL
+                """,
+                tuple(spotify_ids),
+            ).fetchall()
+        return {row["spotify_id"]: dict(row) for row in rows if row["spotify_id"]}
+
+    spotify_ids = []
+    for track_info in tracks:
+        sp_id = track_info.get('spotify_id') or track_info.get('id')
+        if sp_id:
+            spotify_ids.append(sp_id)
+    vault_hits = await asyncio.to_thread(prefetch_vault, list(dict.fromkeys(spotify_ids)))
+    for idx, track_info in enumerate(tracks):
+        sp_id = track_info.get('spotify_id') or track_info.get('id')
+        cached = vault_hits.get(sp_id) if sp_id else None
+        if not cached:
+            continue
+        await ship_cached_track(cached, track_info.get('title') or "Unknown Track", track_info.get('artist') or "Unknown Artist")
+        already_shipped.add(idx)
+        async with state_lock:
+            success_count += 1
+            processed_count += 1
+
     async def update_progress_safe(current_title=""):
         nonlocal last_edit_time
         now = time.time()
@@ -1110,6 +1202,8 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
 
     async def process_single_batch_track(idx, track_info):
         nonlocal success_count, failed_count, processed_count
+        if idx in already_shipped:
+            return True
         search_query = track_info['search_query']
         title = track_info['title']
         artist = track_info['artist']
@@ -1167,8 +1261,6 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                         cached = dict(cached_row)
 
                 if cached:
-                    cached = dict(cached)
-                    # همگام‌سازی ناهمگام لیریک برای وب‌پلیر بدون بلاک کردن یا رایت روی کاور اختصاصی
                     if cached.get('file_unique_id'):
                         def backfill_batch_lyrics():
                             try:
@@ -1186,53 +1278,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                                 pass
                         asyncio.create_task(asyncio.to_thread(backfill_batch_lyrics))
 
-                    d_name = "Hub"
-                    reply_markup = None
-
-                    track_db_id = cached.get('id') if isinstance(cached, dict) else None
-                    if not track_db_id and cached.get('storage_message_id'):
-                        try:
-                            with sqlite3.connect(Config.DATABASE_URI) as conn:
-                                row = conn.execute("SELECT id FROM tracks WHERE storage_message_id = ? LIMIT 1", (cached['storage_message_id'],)).fetchone()
-                                if row: track_db_id = row[0]
-                        except Exception:
-                            pass
-
-                    if user_id and track_db_id:
-                        from core.services.bot.database import log_user_download
-                        await asyncio.to_thread(log_user_download, user_id, track_db_id, 'spotify_playlist', user_first_name)
-
-                    if session_token and track_db_id:
-                        def update_hub():
-                            with sqlite3.connect(Config.DATABASE_URI) as conn:
-                                conn.row_factory = sqlite3.Row  
-                                res = conn.execute("SELECT device_name, admin_id FROM sessions WHERE token=?", (session_token,)).fetchone()
-                                d_n = res['device_name'] if res and res['device_name'] else f"Hub-{session_token[:4]}"
-                                h_admin_id = res['admin_id'] if res else None
-                            
-                            int_uid = get_user_id(user_id)
-                            safe_owner = h_admin_id if h_admin_id else int_uid
-                            bot_db_exec("INSERT INTO playlist_items (owner_id, track_id, added_by, session_token) VALUES (?, ?, ?, ?)",
-                                        (safe_owner, track_db_id, int_uid, session_token))
-                            return d_n
-
-                        d_name = await asyncio.to_thread(update_hub)
-                        base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
-                        hub_url = f"{base_url}/live/{session_token}"
-                        reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Open Player", url=hub_url)]])
-
-                        notify_web_bridge({
-                            'type': 'new_track', 'title': title, 'performer': artist,
-                            'file_unique_id': cached['file_unique_id'], 'duration': cached['duration'],
-                            'added_by': user_first_name, 'session_token': session_token,
-                            'sync_timestamp': time.time()
-                        })
-
-                    hub_link = f"[{d_name}]({hub_url})" if session_token else ""
-                    user_caption = f"🎧 *{title}*\n👤 {artist}" + (f"\n📡 Added to: {hub_link}" if session_token else "")
-                    await delivery_queue.put((cached, title, artist, user_caption, reply_markup))
-
-                    await process_auto_broadcast(local_bot, cached['file_id'], title, artist, user_first_name)
+                    await ship_cached_track(cached, title, artist)
                     async with state_lock:
                         success_count += 1
                         processed_count += 1
