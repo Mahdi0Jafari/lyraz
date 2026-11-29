@@ -158,26 +158,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     logger.warning(f"Could not notify referrer {referrer_tg_id}: {e}")
 
                 inviter_display = referrer_name or "a friend"
+                is_admin = bool(
+                    current_token and session and session.get('admin_id') == internal_uid
+                )
                 welcome_msg = (
-                    f"👋 *Welcome to Lyraz, {user.first_name}!*\n"
-                    f"🎉 You were invited by *{inviter_display}*!\n\n"
-                    f"🎁 *Welcome Bonus:* +5 Extra Daily Downloads unlocked!\n\n"
-                    "🎼 *What can I do?*\n"
-                    "📥 *Download:* Paste a Spotify/YouTube link to get tracks at 320kbps.\n"
-                    "🔍 *Search:* Instantly find any song from our catalog.\n"
-                    "📡 *Live Sync:* Stream music live on multiple screens with our Web Player.\n\n"
-                    "👇 *Choose an option below to get started:*"
+                    f"👋 Hi *{user.first_name}* — invited by *{inviter_display}*.\n"
+                    f"🎁 *+5* extra daily downloads unlocked.\n\n"
+                    f"🔗 Send a *Spotify*, *YouTube*, or *SoundCloud* link and I’ll get the track.\n"
+                    f"🔍 Or type a song name to search."
                 )
                 await update.message.reply_text(
-                    welcome_msg, 
-                    parse_mode=ParseMode.MARKDOWN, 
-                    reply_markup=get_main_menu_keyboard(),
-                    disable_web_page_preview=True
-                )
-                await update.message.reply_text(
-                    "⚡️ *Quick Actions:*",
+                    welcome_msg,
                     parse_mode=ParseMode.MARKDOWN,
-                    reply_markup=get_onboarding_keyboard(current_token, is_admin=is_admin)
+                    reply_markup=get_onboarding_keyboard(current_token, is_admin=is_admin),
+                    disable_web_page_preview=True,
                 )
                 return
         except Exception as e:
@@ -191,32 +185,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if current_token and session:
             d_name = session['device_name'] or "Hub"
             is_admin = (session['admin_id'] == internal_uid)
-            role_text = "Admin" if is_admin else "Guest"
             welcome_msg = (
-                f"🟢 <b>Connected to Hub: {html.escape(d_name)}</b> ({role_text})\n"
-                f"──────────────────────\n"
-                f"📡 <i>Your phone is actively paired with this Hub.</i>\n\n"
-                f"👇 <i>Paste any YouTube/Spotify link, or choose an action below:</i>"
+                f"🟢 Connected to <b>{html.escape(d_name)}</b>.\n\n"
+                f"🔗 Send a <b>Spotify</b>, <b>YouTube</b>, or <b>SoundCloud</b> link "
+                f"to play it here."
             )
         else:
-            base_url = Config.BASE_URL if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
+            safe_name = html.escape(user.first_name or "there")
             welcome_msg = (
-                f"👋 <b>Welcome to Lyraz Hubs, {html.escape(user.first_name)}!</b>\n"
-                f"──────────────────────\n"
-                f"🎼 <i>Centralized Live Audio & Social Playback</i>\n\n"
-                f"👇 <i>Open <a href='{base_url}'>Lyraz Web Player</a> on your TV/screen to connect, or choose an action:</i>"
+                f"👋 Hi <b>{safe_name}</b> — send a <b>Spotify</b>, <b>YouTube</b>, "
+                f"or <b>SoundCloud</b> link and I’ll get the track.\n\n"
+                f"🔍 Or type a song name to search."
             )
 
+        # One short message + a couple of inline actions (no second "Quick Actions" blast).
         await update.message.reply_text(
-            welcome_msg, 
-            parse_mode=ParseMode.HTML, 
-            reply_markup=get_main_menu_keyboard(),
-            disable_web_page_preview=True
-        )
-        await update.message.reply_text(
-            "⚡️ <b>Quick Actions:</b>",
+            welcome_msg,
             parse_mode=ParseMode.HTML,
-            reply_markup=get_onboarding_keyboard(current_token, is_admin=is_admin)
+            reply_markup=get_onboarding_keyboard(current_token, is_admin=is_admin),
+            disable_web_page_preview=True,
         )
 
 # ==========================================

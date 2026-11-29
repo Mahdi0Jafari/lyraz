@@ -30,17 +30,17 @@ def get_onboarding_keyboard(session_token=None, is_admin=True):
     base_url = Config.BASE_URL.rstrip('/') if Config.BASE_URL else "http://localhost:5000"
     
     if not session_token:
-        # Scenario 1: Not Connected -> Focus on Discovery and Connection
+        # Scenario 1: Not Connected — first action is search/download, not Hub marketing
         buttons.append([
-            InlineKeyboardButton("🌐 Open Web Player", url=base_url)
+            InlineKeyboardButton("🔍 Search", switch_inline_query_current_chat="")
         ])
         buttons.append([
-            InlineKeyboardButton("🔍 Try Inline Search", switch_inline_query_current_chat="")
+            InlineKeyboardButton("🌐 Web Player", url=base_url)
         ])
     else:
         # Scenario 2: Connected -> Provide links based on Admin/Guest role
         buttons.append([
-            InlineKeyboardButton("🔍 Tap to Search & Play", switch_inline_query_current_chat=""),
+            InlineKeyboardButton("🔍 Search", switch_inline_query_current_chat=""),
         ])
         
         live_url = f"{base_url}/live/{session_token}"
