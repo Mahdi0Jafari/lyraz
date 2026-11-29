@@ -1411,18 +1411,26 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     break
             vault_youtube_id = youtube_id or (f"sp_{spotify_id}" if spotify_id else None)
 
-            # Extract performer & title safely
+            # Extract performer & title safely (Audio object or audio Document/m4a)
             raw_title = getattr(audio, 'title', None)
             raw_performer = getattr(audio, 'performer', None)
-            if not raw_title and hasattr(audio, 'file_name') and audio.file_name:
-                base_name = audio.file_name.rsplit('.', 1)[0]
+            raw_duration = getattr(audio, 'duration', None) or 0
+            file_name = getattr(audio, 'file_name', None)
+            if (not raw_title or not raw_performer) and file_name:
+                base_name = file_name.rsplit('.', 1)[0]
+                # Busta_Rhymes_–_Touch_It_... or Artist - Title
                 if ' - ' in base_name:
-                    raw_performer, raw_title = base_name.split(' - ', 1)
-                else:
-                    raw_title = base_name
+                    left, right = base_name.split(' - ', 1)
+                    raw_performer = raw_performer or left.strip()
+                    raw_title = raw_title or right.strip()
+                elif '_' in base_name and not raw_title:
+                    raw_title = base_name.replace('_', ' ').strip()
 
             clean_title = (raw_title or "Unknown Track").strip()[:300]
             clean_performer = (raw_performer or "Unknown Artist").strip()[:300]
+            # Prefer duration from the Audio object; documents may omit it.
+            if not raw_duration and update.message.audio:
+                raw_duration = update.message.audio.duration or 0
 
             # Build channel caption with dedicated non-conflicting route tag
             channel_caption = (
@@ -1474,19 +1482,29 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     storage_msg_id = copied_msg.message_id
                 except Exception as copy_err:
-                    logger.warning(f"copy_message failed ({copy_err}), falling back to send_audio...")
-                    sent_msg = await context.bot.send_audio(
-                        chat_id=dest_channel,
-                        audio=audio.file_id,
-                        caption=channel_caption,
-                        title=clean_title,
-                        performer=clean_performer,
-                        duration=getattr(audio, 'duration', 0) or 0
-                    )
+                    logger.warning(f"copy_message failed ({copy_err}), falling back to re-send...")
+                    # m4a from MusicsHuntersbot arrives as Document; send_audio() rejects those file_ids.
+                    if update.message.audio:
+                        sent_msg = await context.bot.send_audio(
+                            chat_id=dest_channel,
+                            audio=audio.file_id,
+                            caption=channel_caption,
+                            title=clean_title,
+                            performer=clean_performer,
+                            duration=raw_duration or 0,
+                        )
+                    else:
+                        sent_msg = await context.bot.send_document(
+                            chat_id=dest_channel,
+                            document=audio.file_id,
+                            caption=channel_caption,
+                            filename=file_name or f"{clean_title}.m4a",
+                        )
                     storage_msg_id = sent_msg.message_id
 
             # Register in SQLite database
-            thumb_file_id = audio.thumbnail.file_id if getattr(audio, 'thumbnail', None) else None
+            thumb = getattr(audio, 'thumbnail', None)
+            thumb_file_id = thumb.file_id if thumb else None
             with sqlite3.connect(Config.DATABASE_URI) as conn:
                 conn.execute("""
                     INSERT OR REPLACE INTO tracks 
@@ -1497,7 +1515,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     audio.file_id,
                     clean_title,
                     clean_performer,
-                    getattr(audio, 'duration', 0) or 0,
+                    raw_duration or 0,
                     getattr(audio, 'file_size', 0) or 0,
                     thumb_file_id,
                     vault_youtube_id,

@@ -77,9 +77,27 @@ def run_bot_service():
             app.add_handler(InlineQueryHandler(inline_music_search))
             app.add_handler(CallbackQueryHandler(handle_callbacks))
             
-            # Audio & audio document handler
-            audio_filter = filters.AUDIO | filters.Document.Category("audio") if hasattr(filters.Document, "Category") else (filters.AUDIO | filters.Document.ALL)
-            app.add_handler(MessageHandler(audio_filter, handle_audio))
+            # Audio handler. MusicsHuntersbot (YouTube) often sends m4a as a Document
+            # (audio/mp4), so cloud-leech captions must accept any document.
+            cloud_leech_media = filters.CaptionRegex(r"(?i)#cloud_leech") & (
+                filters.AUDIO | filters.Document.ALL
+            )
+            if hasattr(filters.Document, "AUDIO"):
+                normal_audio = filters.AUDIO | filters.Document.AUDIO
+            elif hasattr(filters.Document, "Category"):
+                normal_audio = filters.AUDIO | filters.Document.Category("audio")
+            else:
+                normal_audio = filters.AUDIO | filters.Document.ALL
+            # m4a from Telegram bots is frequently audio/mp4
+            try:
+                normal_audio = normal_audio | filters.Document.MimeType("audio/mp4")
+            except Exception:
+                pass
+            try:
+                normal_audio = normal_audio | filters.Document.FileExtension("m4a")
+            except Exception:
+                pass
+            app.add_handler(MessageHandler(cloud_leech_media | normal_audio, handle_audio))
             
             app.add_handler(ChatMemberHandler(handle_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
             

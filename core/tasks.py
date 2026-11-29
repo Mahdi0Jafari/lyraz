@@ -299,6 +299,14 @@ async def deliver_audio_safe(local_bot, chat_id, track_row, title, artist, user_
         except Exception:
             pass
 
+    async def _send_as_document(caption, parse_mode):
+        """YouTube leech often arrives as m4a Document — send_audio rejects those file_ids."""
+        return await local_bot.send_document(
+            chat_id=chat_id, document=file_id, caption=caption,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup
+        )
+
     try:
         try:
             return await local_bot.send_audio(
@@ -309,7 +317,8 @@ async def deliver_audio_safe(local_bot, chat_id, track_row, title, artist, user_
                 reply_markup=reply_markup
             )
         except Exception as md_err:
-            if "can't find end of the entity" in str(md_err).lower() or "can't parse entities" in str(md_err).lower():
+            err_l = str(md_err).lower()
+            if "can't find end of the entity" in err_l or "can't parse entities" in err_l:
                 # حذف فرمت مارک‌داون در صورت وجود کاراکترهای خاص در نام آهنگ
                 clean_caption = user_caption.replace('*', '').replace('_', '').replace('`', '').replace('[', '').replace(']', '')
                 return await local_bot.send_audio(
@@ -319,6 +328,13 @@ async def deliver_audio_safe(local_bot, chat_id, track_row, title, artist, user_
                     parse_mode=None,
                     reply_markup=reply_markup
                 )
+            # Document file_id (audio/mp4 m4a) cannot be sent via send_audio
+            if any(x in err_l for x in ("wrong type of the web page content", "can't use file of type", "wrong file identifier", "file_id_invalid")):
+                try:
+                    return await _send_as_document(user_caption, ParseMode.MARKDOWN)
+                except Exception:
+                    clean_caption = user_caption.replace('*', '').replace('_', '').replace('`', '').replace('[', '').replace(']', '')
+                    return await _send_as_document(clean_caption, None)
             raise md_err
     except Exception as send_err:
         err_msg = str(send_err).lower()
@@ -343,15 +359,18 @@ async def deliver_audio_safe(local_bot, chat_id, track_row, title, artist, user_
                     from_chat_id=Config.STORAGE_CHANNEL_ID,
                     message_id=storage_msg_id
                 )
-                if fwd and fwd.audio:
-                    new_file_id = fwd.audio.file_id
-                    t_id = track_row.get('id') if isinstance(track_row, dict) else (track_row['id'] if 'id' in track_row.keys() else None)
-                    if t_id:
-                        bot_db_exec("UPDATE tracks SET file_id=? WHERE id=?", (new_file_id, t_id))
-                    try:
-                        await local_bot.delete_message(chat_id=Config.STORAGE_CHANNEL_ID, message_id=fwd.message_id)
-                    except Exception:
-                        pass
+                healed_audio = fwd.audio if fwd else None
+                healed_doc = fwd.document if fwd and not healed_audio else None
+                new_file_id = (healed_audio.file_id if healed_audio else (healed_doc.file_id if healed_doc else None))
+                t_id = track_row.get('id') if isinstance(track_row, dict) else (track_row['id'] if 'id' in track_row.keys() else None)
+                if new_file_id and t_id:
+                    bot_db_exec("UPDATE tracks SET file_id=? WHERE id=?", (new_file_id, t_id))
+                    file_id = new_file_id
+                try:
+                    await local_bot.delete_message(chat_id=Config.STORAGE_CHANNEL_ID, message_id=fwd.message_id)
+                except Exception:
+                    pass
+                if healed_audio:
                     try:
                         return await local_bot.send_audio(
                             chat_id=chat_id, audio=new_file_id, caption=user_caption,
@@ -365,6 +384,12 @@ async def deliver_audio_safe(local_bot, chat_id, track_row, title, artist, user_
                             title=title, performer=artist, parse_mode=None,
                             reply_markup=reply_markup
                         )
+                if healed_doc and new_file_id:
+                    try:
+                        return await _send_as_document(user_caption, ParseMode.MARKDOWN)
+                    except Exception:
+                        clean_caption = user_caption.replace('*', '').replace('_', '').replace('`', '').replace('[', '').replace(']', '')
+                        return await _send_as_document(clean_caption, None)
             except Exception as heal_err:
                 logger.error(f"Self-healing failed: {heal_err}")
         raise send_err
@@ -732,11 +757,13 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                                 if message_id and not is_batch and chat_id:
                                     try:
                                         if leech_track_data.get('file_id'):
-                                            await local_bot.send_audio(
-                                                chat_id=chat_id,
-                                                audio=leech_track_data['file_id'],
-                                                caption=f"🎵 <b>{final_title}</b> - {final_artist}\n⚡️ <i>Lyraz Cloud Vault</i>",
-                                                parse_mode=ParseMode.HTML
+                                            await deliver_audio_safe(
+                                                local_bot,
+                                                chat_id,
+                                                leech_track_data,
+                                                final_title,
+                                                final_artist,
+                                                f"🎵 *{final_title}* - {final_artist}\n⚡️ _Lyraz Cloud Vault_",
                                             )
                                             await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
                                     except Exception as send_err:

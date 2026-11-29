@@ -516,7 +516,7 @@ class TelegramLeechService:
                         return False, "No audio file received from Telegram bots."
                     return False, "Telegram bots stayed silent."
 
-                # 3. Extract metadata
+                # 3. Extract metadata from the bot file (keep these for DB wait fallback)
                 doc = audio_msg.document or audio_msg.audio
                 file_title = "Unknown Track"
                 performer = "Unknown Artist"
@@ -529,12 +529,6 @@ class TelegramLeechService:
                     if hasattr(attr, 'duration') and attr.duration:
                         duration = attr.duration
 
-                # Prefer the caller's labels when the bot returns a messy filename-like tag.
-                if title:
-                    file_title = title
-                if artist:
-                    performer = artist
-
                 # 4. Pure Telegram Cloud relay to official Lyraz Bot (Zero Server Bandwidth)
                 bot_handle = (Config.BOT_USERNAME or 'LyrazBot').lstrip('@')
                 if not cls._bot_entity:
@@ -546,14 +540,22 @@ class TelegramLeechService:
                     relay_caption += f" yt:{youtube_id}"
                 
                 logger.info(f"[LeechEngine] Relaying '{file_title}' cloud-to-cloud to @{bot_handle} (Zero download)...")
-                await client.send_file(bot_entity, audio_msg.media, caption=relay_caption)
+                # Force audio attributes so Bot API is more likely to expose this as playable media.
+                await client.send_file(
+                    bot_entity,
+                    audio_msg.media,
+                    caption=relay_caption,
+                    attributes=getattr(doc, 'attributes', None),
+                )
                 
                 # Anti-flood breathing room before next track
                 await asyncio.sleep(0.8)
 
-            # 5. Wait for official Bot to copy audio to storage channel & save in SQLite (fast 0.15s polling)
+            # 5. Wait for official Bot to copy audio to storage channel & save in SQLite
+            # YouTube/m4a document handling can need a bit longer than Spotify mp3.
             found_track = None
-            for _ in range(50):  # up to 7.5s wait
+            wait_loops = 80 if youtube_id and not spotify_id else 50  # up to 12s / 7.5s
+            for _ in range(wait_loops):
                 await asyncio.sleep(0.15)
                 with sqlite3.connect(Config.DATABASE_URI) as conn:
                     conn.row_factory = sqlite3.Row
