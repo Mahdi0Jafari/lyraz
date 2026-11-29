@@ -2,7 +2,10 @@
 """
 Lyraz Telegram Cloud Leech Service.
 Supports direct MTProto web authentication via Admin Panel, dynamic StringSession
-storage in SQLite settings table, and multi-bot pool with @DeezerMusicBot priority and @deezload2bot fallback.
+storage in SQLite settings table, and a multi-bot pool ordered by measured
+reply speed: @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, then
+@deezload2bot. A bot is only in the pool if a raw Spotify link comes back
+as an audio file.
 """
 
 import os
@@ -27,10 +30,34 @@ logger = logging.getLogger(__name__)
 
 # Temporary in-memory state for pending auth requests before session finalization
 _PENDING_AUTHS = {}
+_LEECH_MARK_RE = re.compile(r"\[leech_(?:miss|gave_up|tries:\d+|at:\d+|silent:\d+)\]")
+_LEECH_TRIES_RE = re.compile(r"\[leech_tries:(\d+)\]")
+_LEECH_SILENT_RE = re.compile(r"\[leech_silent:(\d+)\]")
+_NOT_FOUND_RE = re.compile(
+    r"(not found|couldn.?t find|cannot find|can.?t find|unavailable|no results|"
+    r"invalid link|nothing found|doesn.?t exist|not available|"
+    r"پیدا نشد|موجود نیست|در دسترس نیست)",
+    re.IGNORECASE,
+)
 
 class TelegramLeechService:
-    PRIMARY_BOT = "@DeezerMusicBot"
-    BACKUP_BOT = "@deezload2bot"
+    # handle, click the first inline button (only deezload answers that way)
+    BOT_POOL = (
+        ("@MusicsHuntersbot", False),
+        ("@SpotSeekBot", False),
+        ("@DeezerMusicBot", False),
+        ("@deezload2bot", True),
+    )
+    PRIMARY_BOT = BOT_POOL[0][0]
+    BACKUP_BOT = BOT_POOL[1][0]
+    # First pass is long enough for a cached file. A fully silent pass gets
+    # one later retry with the longer window, for an uncached fetch or a blip.
+    LEECH_FAST_SECONDS = 8
+    LEECH_SLOW_SECONDS = 20
+    LEECH_POLL_SECONDS = 0.35
+    # A track the bots already answered empty is not asked again.
+    # Transient failures wait this long before another background attempt.
+    LEECH_COOLDOWN_SECONDS = 6 * 60 * 60
     _active_client = None
     _active_session_str = None
     _active_loop = None
@@ -378,53 +405,44 @@ class TelegramLeechService:
         cls._is_user_busy = True
         try:
             async with cls._get_leech_lock():
-                # 1. Query Primary Bot: @DeezerMusicBot with auto-retry
-                for attempt in range(1, 3):
-                    logger.info(f"[LeechEngine] Querying {cls.PRIMARY_BOT} for {spotify_url} (Attempt {attempt}/2)...")
-                    sent_req = await client.send_message(cls.PRIMARY_BOT, spotify_url)
-                    
-                    # High-frequency adaptive polling: check every 0.35s (up to 14s wait per attempt)
-                    for _ in range(40):
-                        await asyncio.sleep(0.35)
-                        recent = await client.get_messages(cls.PRIMARY_BOT, limit=5)
-                        for m in recent:
-                            if m.id > sent_req.id and (m.document or m.audio):
-                                audio_msg = m
-                                used_bot = cls.PRIMARY_BOT
-                                break
-                        if audio_msg:
-                            break
-                    if audio_msg:
-                        break
-                    if attempt == 1:
-                        logger.info(f"[LeechEngine] {cls.PRIMARY_BOT} delayed, pausing 2s before retry...")
-                        await asyncio.sleep(2)
+                window = cls.LEECH_SLOW_SECONDS if cls._silence_passes(spotify_url) >= 1 else cls.LEECH_FAST_SECONDS
+                steps = max(1, int(window / cls.LEECH_POLL_SECONDS))
+                outcomes = []
 
-                # 2. Failover to @deezload2bot
-                if not audio_msg:
-                    logger.warning(f"[LeechEngine] {cls.PRIMARY_BOT} did not respond in time. Failing over to {cls.BACKUP_BOT}...")
-                    sent_req2 = await client.send_message(cls.BACKUP_BOT, spotify_url)
-                    
-                    # Check every 0.4s (up to 14s wait)
-                    for _ in range(35):
-                        await asyncio.sleep(0.4)
-                        recent = await client.get_messages(cls.BACKUP_BOT, limit=5)
+                async def _take_audio(bot_handle, click_button):
+                    nonlocal audio_msg, used_bot
+                    logger.info(f"[LeechEngine] Querying {bot_handle} for {spotify_url} ({window:.0f}s)...")
+                    sent_req = await client.send_message(bot_handle, spotify_url)
+                    for _ in range(steps):
+                        await asyncio.sleep(cls.LEECH_POLL_SECONDS)
+                        recent = await client.get_messages(bot_handle, limit=5)
                         for m in recent:
-                            if m.id > sent_req2.id:
-                                if m.document or m.audio:
-                                    audio_msg = m
-                                    used_bot = cls.BACKUP_BOT
-                                    break
-                                elif m.buttons and not audio_msg:
-                                    try:
-                                        await m.click(0, 0)
-                                    except Exception:
-                                        pass
-                        if audio_msg:
-                            break
+                            if m.id <= sent_req.id or m.out:
+                                continue
+                            if m.document or m.audio:
+                                audio_msg = m
+                                used_bot = bot_handle
+                                return "audio"
+                            if click_button and m.buttons:
+                                try:
+                                    await m.click(0, 0)
+                                except Exception:
+                                    pass
+                            elif _NOT_FOUND_RE.search(m.message or ""):
+                                return "rejected"
+                    return "silence"
+
+                for bot_handle, click_button in cls.BOT_POOL:
+                    outcome = await _take_audio(bot_handle, click_button)
+                    if outcome == "audio":
+                        break
+                    outcomes.append(outcome)
+                    logger.warning(f"[LeechEngine] {bot_handle} returned {outcome}.")
 
                 if not audio_msg or not (audio_msg.document or audio_msg.audio):
-                    return False, "No audio file received from Telegram bots."
+                    if outcomes and all(item == "rejected" for item in outcomes):
+                        return False, "No audio file received from Telegram bots."
+                    return False, "Telegram bots stayed silent."
 
                 # 3. Extract metadata
                 doc = audio_msg.document or audio_msg.audio
@@ -550,9 +568,150 @@ class TelegramLeechService:
 
         ok, res = await cls.leech_track(spotify_url, target_channel_id)
         if not ok:
+            cls._stamp_leech_result(spotify_url, res)
             return False, res, "leech_failed"
 
         return True, res, "ingested"
+
+    @staticmethod
+    def _spotify_id_from_url(spotify_url):
+        if not spotify_url:
+            return None
+        match = re.search(r"track/([a-zA-Z0-9]+)", spotify_url)
+        return match.group(1) if match else None
+
+    @classmethod
+    def _open_campaign_rows(cls, conn, spotify_url):
+        spotify_id = cls._spotify_id_from_url(spotify_url)
+        if spotify_id:
+            return conn.execute(
+                """
+                SELECT id, error_msg FROM campaign_tracks
+                WHERE status != 'completed'
+                  AND (spotify_url = ? OR spotify_url LIKE ?)
+                """,
+                (spotify_url, f"%{spotify_id}%"),
+            ).fetchall()
+        return conn.execute(
+            """
+            SELECT id, error_msg FROM campaign_tracks
+            WHERE status != 'completed' AND spotify_url = ?
+            """,
+            (spotify_url,),
+        ).fetchall()
+
+    @classmethod
+    def _silence_passes(cls, spotify_url):
+        """How many fully silent bot-pool passes are already recorded for this track."""
+        if not spotify_url:
+            return 0
+        try:
+            with sqlite3.connect(Config.DATABASE_URI) as conn:
+                best = 0
+                for _row_id, error_msg in cls._open_campaign_rows(conn, spotify_url):
+                    found = _LEECH_SILENT_RE.search(error_msg or "")
+                    if found:
+                        best = max(best, int(found.group(1)))
+                return best
+        except Exception:
+            return 0
+
+    @staticmethod
+    def preserve_leech_mark(existing, new_message):
+        """Keep a permanent bot-miss mark when a later step rewrites error_msg."""
+        existing = existing or ""
+        marks = []
+        for mark in _LEECH_MARK_RE.findall(existing):
+            if mark not in marks:
+                marks.append(mark)
+        permanent = [mark for mark in marks if mark in ("[leech_miss]", "[leech_gave_up]")]
+        if permanent:
+            if "[max_retries]" in (new_message or "") and "[max_retries]" not in existing:
+                return f"{new_message} {' '.join(permanent)}".strip()
+            return existing
+        if marks:
+            return f"{new_message} {' '.join(marks)}".strip()
+        return new_message
+
+    @classmethod
+    def leech_already_exhausted(cls, spotify_url):
+        """True when both bots already returned no audio, or the relay was given up."""
+        if not spotify_url:
+            return False
+        try:
+            with sqlite3.connect(Config.DATABASE_URI) as conn:
+                for _row_id, error_msg in cls._open_campaign_rows(conn, spotify_url):
+                    error_msg = error_msg or ""
+                    if "[leech_miss]" in error_msg or "[leech_gave_up]" in error_msg:
+                        return True
+        except Exception:
+            return False
+        return False
+
+    @classmethod
+    def _stamp_leech_result(cls, spotify_url, reason):
+        """
+        Remember a real bot miss so rescue does not ask again.
+        A relay timeout gets one extra try. Other errors only cool down.
+        """
+        if not spotify_url:
+            return
+        reason = reason if isinstance(reason, str) else str(reason or "")
+        definitive = "No audio file received" in reason
+        silent = "stayed silent" in reason
+        relay_timeout = "Timed out waiting for official Lyraz Bot" in reason
+        now = int(time.time())
+        logged_miss = False
+        logged_giveup = False
+        try:
+            with sqlite3.connect(Config.DATABASE_URI) as conn:
+                for row_id, prev in cls._open_campaign_rows(conn, spotify_url):
+                    prev = prev or ""
+                    if "[leech_miss]" in prev or "[leech_gave_up]" in prev:
+                        continue
+                    if definitive:
+                        msg = "No audio file received from Telegram bots. [leech_miss]"
+                        if not logged_miss:
+                            logger.info(
+                                f"[LeechEngine] No audio for {spotify_url}. "
+                                "Marked [leech_miss]; bots will not be asked again."
+                            )
+                            logged_miss = True
+                    elif silent:
+                        found = _LEECH_SILENT_RE.search(prev)
+                        attempt = int(found.group(1)) + 1 if found else 1
+                        if attempt >= 2:
+                            msg = "No audio file received from Telegram bots. [leech_miss]"
+                            if not logged_miss:
+                                logger.info(
+                                    f"[LeechEngine] Bots stayed silent twice for {spotify_url}. "
+                                    "Marked [leech_miss]."
+                                )
+                                logged_miss = True
+                        else:
+                            msg = f"{reason} [leech_silent:{attempt}]"
+                    elif relay_timeout:
+                        found = _LEECH_TRIES_RE.search(prev)
+                        attempt = int(found.group(1)) + 1 if found else 1
+                        if attempt >= 2:
+                            msg = f"{reason} [leech_gave_up]"
+                            if not logged_giveup:
+                                logger.info(
+                                    f"[LeechEngine] Relay timed out twice for {spotify_url}. "
+                                    "Marked [leech_gave_up]."
+                                )
+                                logged_giveup = True
+                        else:
+                            msg = f"{reason} [leech_tries:{attempt}]"
+                    else:
+                        msg = f"{reason} [leech_at:{now}]"
+                    conn.execute(
+                        "UPDATE campaign_tracks SET error_msg = ? WHERE id = ?",
+                        (msg, row_id),
+                    )
+                conn.commit()
+        except Exception as stamp_err:
+            logger.warning(f"[LeechEngine] Could not record leech outcome: {stamp_err}")
 
     @classmethod
     async def rescue_failed_batch(cls, batch_size=5):
@@ -572,10 +731,18 @@ class TelegramLeechService:
             failed_tracks = conn.execute("""
                 SELECT id, title, artist, spotify_url, youtube_id, campaign_id
                 FROM campaign_tracks
-                WHERE status = 'failed' AND spotify_url IS NOT NULL
+                WHERE status = 'failed'
+                  AND spotify_url IS NOT NULL
+                  AND instr(IFNULL(error_msg, ''), '[leech_miss]') = 0
+                  AND instr(IFNULL(error_msg, ''), '[leech_gave_up]') = 0
+                  AND (
+                        instr(IFNULL(error_msg, ''), '[leech_at:') = 0
+                        OR CAST(substr(error_msg, instr(error_msg, '[leech_at:') + 10, 10) AS INTEGER)
+                           < CAST(strftime('%s','now') AS INTEGER) - ?
+                  )
                 ORDER BY id ASC
                 LIMIT ?
-            """, (batch_size,)).fetchall()
+            """, (cls.LEECH_COOLDOWN_SECONDS, batch_size)).fetchall()
 
         if not failed_tracks:
             return True, {"rescued": 0, "failed": 0, "message": "No failed tracks with Spotify links found for rescue."}

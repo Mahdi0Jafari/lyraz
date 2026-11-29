@@ -86,7 +86,7 @@
                         <h3 class="text-sm font-extrabold text-white">Telegram Userbot & Cloud Leech Engine</h3>
                         <span id="userbot-badge" class="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-white/5 text-gray-400 border border-white/10">Checking...</span>
                     </div>
-                    <p class="text-[11px] text-gray-400 mt-0.5">Automated cloud-to-cloud ingestion from @DeezerMusicBot & @deezload2bot straight into your storage channel (0 MB server bandwidth).</p>
+                    <p class="text-[11px] text-gray-400 mt-0.5">Automated cloud-to-cloud ingestion from @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, and @deezload2bot straight into your storage channel (0 MB server bandwidth).</p>
                 </div>
             </div>
             
@@ -822,7 +822,7 @@
         btn.disabled = true;
         btn.innerHTML = `<span class="material-symbols-outlined text-[16px] animate-spin">progress_activity</span> Leeching...`;
         resBox.classList.remove('hidden');
-        resBox.innerHTML = `⏳ Sending link to @DeezerMusicBot and waiting for cloud relay...`;
+        resBox.innerHTML = `⏳ Asking the music bots and waiting for cloud relay...`;
 
         try {
             const res = await fetch('/api/admin/userbot/test_leech', {

@@ -703,7 +703,16 @@ class CatalogAutopilotService:
             # همگام‌سازی قطعات منقضی یا ناموفق در جدول campaign_tracks (فقط در صورتی که در tracks یا لاگ‌های موفق وجود نداشته باشند)
             conn.execute("""
                 UPDATE campaign_tracks
-                SET status = 'failed', error_msg = 'Permanently unavailable [synced/timeout]'
+                SET status = 'failed',
+                    error_msg = CASE
+                        WHEN instr(IFNULL(error_msg, ''), '[leech_miss]') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_gave_up]') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_tries:') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_at:') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_silent:') > 0
+                        THEN error_msg
+                        ELSE 'Permanently unavailable [synced/timeout]'
+                    END
                 WHERE status IN ('queued', 'downloading')
                   AND youtube_id NOT IN (SELECT youtube_id FROM tracks WHERE youtube_id IS NOT NULL)
                   AND (
@@ -727,7 +736,7 @@ class CatalogAutopilotService:
 
             # ۱. خودترمیمی هوشمند با سقف تلاش مجدد (حداکثر ۲ بار تلاش)
             stuck_tracks = conn.execute("""
-                SELECT ct.id, ct.title, ct.artist, ct.youtube_id, ct.cover_url, ct.duration_seconds, ac.target_channel_id, ac.artist_name 
+                SELECT ct.id, ct.title, ct.artist, ct.youtube_id, ct.cover_url, ct.duration_seconds, ct.error_msg, ac.target_channel_id, ac.artist_name 
                 FROM campaign_tracks ct
                 JOIN artist_campaigns ac ON ct.campaign_id = ac.id
                 WHERE ct.youtube_id IS NOT NULL 
@@ -754,10 +763,13 @@ class CatalogAutopilotService:
 
                     fail_count = conn.execute("SELECT COUNT(*) FROM ingestion_logs WHERE youtube_id = ? AND status = 'failed'", (trk['youtube_id'],)).fetchone()[0]
                     if fail_count >= 2:
-                        conn.execute("UPDATE campaign_tracks SET status = 'failed', error_msg = 'Permanently unavailable [max_retries]' WHERE id = ?", (trk['id'],))
+                        from core.services.telegram_leech_service import telegram_leech_service
+                        msg = telegram_leech_service.preserve_leech_mark(trk['error_msg'], 'Permanently unavailable [max_retries]')
+                        conn.execute("UPDATE campaign_tracks SET status = 'failed', error_msg = ? WHERE id = ?", (msg, trk['id']))
                         continue
 
-                    conn.execute("UPDATE campaign_tracks SET status = 'queued', error_msg = NULL WHERE id = ?", (trk['id'],))
+                    kept_error = trk['error_msg'] if trk['error_msg'] and '[leech_' in (trk['error_msg'] or '') else None
+                    conn.execute("UPDATE campaign_tracks SET status = 'queued', error_msg = ? WHERE id = ?", (kept_error, trk['id']))
                     
                     cur = conn.execute("""
                         INSERT INTO ingestion_logs (title, performer, youtube_id, source, status)
@@ -816,7 +828,16 @@ class CatalogAutopilotService:
             # علامت‌گذاری ترک‌های بدون یوتیوب آیدی که بیش از ۲ ساعت مانده‌اند به عنوان failed
             conn.execute("""
                 UPDATE campaign_tracks
-                SET status = 'failed', error_msg = 'No YouTube match available'
+                SET status = 'failed',
+                    error_msg = CASE
+                        WHEN instr(IFNULL(error_msg, ''), '[leech_miss]') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_gave_up]') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_tries:') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_at:') > 0
+                          OR instr(IFNULL(error_msg, ''), '[leech_silent:') > 0
+                        THEN error_msg
+                        ELSE 'No YouTube match available'
+                    END
                 WHERE youtube_id IS NULL AND status = 'queued' AND created_at < datetime('now', '-2 hours')
             """)
             conn.commit()

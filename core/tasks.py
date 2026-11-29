@@ -37,6 +37,27 @@ huey = SqliteHuey(
 # 2. Services
 yt_service = YouTubeService()
 
+def _mark_campaign_track_failed(video_id, message):
+    """Mark a campaign row failed without erasing a permanent bot-miss mark."""
+    if not video_id:
+        return
+    try:
+        from core.services.telegram_leech_service import telegram_leech_service
+        with sqlite3.connect(Config.DATABASE_URI) as conn:
+            rows = conn.execute(
+                "SELECT id, error_msg FROM campaign_tracks WHERE youtube_id = ?",
+                (video_id,),
+            ).fetchall()
+            for row_id, err in rows:
+                kept = telegram_leech_service.preserve_leech_mark(err, message)
+                conn.execute(
+                    "UPDATE campaign_tracks SET status = 'failed', error_msg = ? WHERE id = ?",
+                    (kept, row_id),
+                )
+            conn.commit()
+    except Exception:
+        pass
+
 # ==========================================
 # 🛠 HELPER FUNCTIONS
 # ==========================================
@@ -679,35 +700,38 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
             if spotify_url:
                 try:
                     from core.services.telegram_leech_service import telegram_leech_service
-                    settings = telegram_leech_service._get_db_settings()
-                    if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
-                        logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' via Telegram userbot ({spotify_url})...")
-                        leech_ok, leech_track_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
-                            spotify_url, target_channel_id=target_channel_id
-                        )
-                        if leech_ok:
-                            logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'! Bypassing YouTube download completely.")
-                            if log_id:
-                                try:
-                                    with sqlite3.connect(Config.DATABASE_URI) as conn:
-                                        conn.execute("UPDATE ingestion_logs SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?", (log_id,))
-                                        conn.commit()
-                                except Exception:
-                                    pass
+                    if telegram_leech_service.leech_already_exhausted(spotify_url):
+                        logger.info(f"[Leech Priority] Bots already returned no audio for '{final_title}'. Skipping to YouTube.")
+                    else:
+                        settings = telegram_leech_service._get_db_settings()
+                        if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
+                            logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' via Telegram userbot ({spotify_url})...")
+                            leech_ok, leech_track_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
+                                spotify_url, target_channel_id=target_channel_id
+                            )
+                            if leech_ok:
+                                logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'! Bypassing YouTube download completely.")
+                                if log_id:
+                                    try:
+                                        with sqlite3.connect(Config.DATABASE_URI) as conn:
+                                            conn.execute("UPDATE ingestion_logs SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?", (log_id,))
+                                            conn.commit()
+                                    except Exception:
+                                        pass
 
-                            if message_id and not is_batch and chat_id:
-                                try:
-                                    if leech_track_data.get('file_id'):
-                                        await local_bot.send_audio(
-                                            chat_id=chat_id,
-                                            audio=leech_track_data['file_id'],
-                                            caption=f"🎵 <b>{final_title}</b> - {final_artist}\n⚡️ <i>Lyraz Cloud Vault (320kbps)</i>",
-                                            parse_mode=ParseMode.HTML
-                                        )
-                                        await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
-                                except Exception as send_err:
-                                    logger.warning(f"Failed to forward leeched track to user: {send_err}")
-                            return True
+                                if message_id and not is_batch and chat_id:
+                                    try:
+                                        if leech_track_data.get('file_id'):
+                                            await local_bot.send_audio(
+                                                chat_id=chat_id,
+                                                audio=leech_track_data['file_id'],
+                                                caption=f"🎵 <b>{final_title}</b> - {final_artist}\n⚡️ <i>Lyraz Cloud Vault (320kbps)</i>",
+                                                parse_mode=ParseMode.HTML
+                                            )
+                                            await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
+                                    except Exception as send_err:
+                                        logger.warning(f"Failed to forward leeched track to user: {send_err}")
+                                return True
                 except Exception as leech_err:
                     logger.warning(f"Cloud leech attempt skipped/failed: {leech_err}, falling back to YouTube pipeline.")
 
@@ -732,11 +756,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                             conn.commit()
                     except Exception: pass
                 
-                try:
-                    with sqlite3.connect(Config.DATABASE_URI) as conn:
-                        conn.execute("UPDATE campaign_tracks SET status = 'failed', error_msg = 'Download failed' WHERE youtube_id = ?", (video_id,))
-                        conn.commit()
-                except Exception: pass
+                _mark_campaign_track_failed(video_id, 'Download failed')
 
                 if message_id and not is_batch:
                     try:
@@ -782,11 +802,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                             conn.commit()
                     except Exception: pass
                 
-                try:
-                    with sqlite3.connect(Config.DATABASE_URI) as conn:
-                        conn.execute("UPDATE campaign_tracks SET status = 'failed', error_msg = 'Telegram archive failed' WHERE youtube_id = ?", (video_id,))
-                        conn.commit()
-                except Exception: pass
+                _mark_campaign_track_failed(video_id, 'Telegram archive failed')
 
                 if message_id and not is_batch:
                     await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="❌ Failed to archive track.")
@@ -944,11 +960,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                         WHERE youtube_id = ?
                     """, (video_id,))
                 else:
-                    conn.execute("""
-                        UPDATE campaign_tracks 
-                        SET status = 'failed', error_msg = ? 
-                        WHERE youtube_id = ?
-                    """, (channel_delivery_err, video_id))
+                    _mark_campaign_track_failed(video_id, channel_delivery_err or "Channel delivery failed")
                 
                 # دریافت campaign_id
                 c_row = conn.execute("SELECT campaign_id FROM campaign_tracks WHERE youtube_id = ?", (video_id,)).fetchone()
@@ -1093,17 +1105,20 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                     artist=artist
                 )
 
-                # ⚡️ Fast-Track 2: If NOT in vault, try Telegram Cloud Leech (DeezerBot)
+                # ⚡️ Fast-Track 2: If NOT in vault, try Telegram Cloud Leech (bot pool)
                 # Bypasses YouTube datacenter bot blocks and downloads 320kbps original audio!
                 if not cached and sp_url:
-                    settings = telegram_leech_service._get_db_settings()
-                    if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
-                        logger.info(f"⚡️ [Batch Leech] Cloud leeching '{title}' via Telegram userbot ({sp_url})...")
-                        leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(sp_url, title=title, artist=artist)
-                        if leech_ok and leech_data.get('file_id'):
-                            cached = leech_data
-                        else:
-                            logger.info(f"Batch leech skipped/failed for '{title}': {leech_reason}")
+                    if telegram_leech_service.leech_already_exhausted(sp_url):
+                        logger.info(f"[Batch Leech] Bots already missed '{title}'. Skipping cloud leech.")
+                    else:
+                        settings = telegram_leech_service._get_db_settings()
+                        if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
+                            logger.info(f"⚡️ [Batch Leech] Cloud leeching '{title}' via Telegram userbot ({sp_url})...")
+                            leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(sp_url, title=title, artist=artist)
+                            if leech_ok and leech_data.get('file_id'):
+                                cached = leech_data
+                            else:
+                                logger.info(f"Batch leech skipped/failed for '{title}': {leech_reason}")
 
                 # 🔄 Fallback 3: YouTube Search & yt-dlp only if leech is not available or failed
                 if not cached:
