@@ -543,7 +543,7 @@ class AdminAnalyticsService:
                 'retries': 1,
                 'extractor_args': {
                     'youtubepot-bgutilhttp': {
-                        'base_url': ['http://Lyraz_pot:4416', 'http://pot:4416', 'http://127.0.0.1:4416']
+                        'base_url': ['http://pot:4416', 'http://Lyraz_pot:4416', 'http://127.0.0.1:4416']
                     }
                 }
             }

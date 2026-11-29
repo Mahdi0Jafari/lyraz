@@ -697,20 +697,30 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                 except Exception:
                     pass
 
-            if spotify_url:
+            leech_media_url = spotify_url
+            leech_youtube_id = None
+            if not leech_media_url and video_id and not str(video_id).startswith('sc_'):
+                leech_media_url = f"https://www.youtube.com/watch?v={video_id}"
+                leech_youtube_id = video_id
+
+            if leech_media_url:
                 try:
                     from core.services.telegram_leech_service import telegram_leech_service
-                    if telegram_leech_service.leech_already_exhausted(spotify_url):
-                        logger.info(f"[Leech Priority] Bots already returned no audio for '{final_title}'. Skipping to YouTube.")
+                    if telegram_leech_service.leech_already_exhausted(leech_media_url):
+                        logger.info(f"[Leech Priority] Bots already returned no audio for '{final_title}'. Skipping to yt-dlp.")
                     else:
                         settings = telegram_leech_service._get_db_settings()
                         if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
-                            logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' via Telegram userbot ({spotify_url})...")
+                            logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' via Telegram userbot ({leech_media_url})...")
                             leech_ok, leech_track_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
-                                spotify_url, target_channel_id=target_channel_id, title=final_title, artist=final_artist
+                                leech_media_url,
+                                target_channel_id=target_channel_id,
+                                title=final_title,
+                                artist=final_artist,
+                                youtube_id=leech_youtube_id,
                             )
                             if leech_ok:
-                                logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'! Bypassing YouTube download completely.")
+                                logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'! Bypassing yt-dlp completely.")
                                 if log_id:
                                     try:
                                         with sqlite3.connect(Config.DATABASE_URI) as conn:
@@ -725,7 +735,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                                             await local_bot.send_audio(
                                                 chat_id=chat_id,
                                                 audio=leech_track_data['file_id'],
-                                                caption=f"🎵 <b>{final_title}</b> - {final_artist}\n⚡️ <i>Lyraz Cloud Vault (320kbps)</i>",
+                                                caption=f"🎵 <b>{final_title}</b> - {final_artist}\n⚡️ <i>Lyraz Cloud Vault</i>",
                                                 parse_mode=ParseMode.HTML
                                             )
                                             await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
@@ -733,7 +743,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                                         logger.warning(f"Failed to forward leeched track to user: {send_err}")
                                 return True
                 except Exception as leech_err:
-                    logger.warning(f"Cloud leech attempt skipped/failed: {leech_err}, falling back to YouTube pipeline.")
+                    logger.warning(f"Cloud leech attempt skipped/failed: {leech_err}, falling back to yt-dlp pipeline.")
 
             # محاسبه هوشمند بیت‌ریت برای فایل‌های طولانی (بیش از ۲۰ دقیقه) تا حجم فایل زیر ۴۸ مگابایت تلگرام بماند
             effective_quality = quality

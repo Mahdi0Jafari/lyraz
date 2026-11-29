@@ -362,6 +362,35 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     except:
         title, artist = "YouTube Track", "Unknown Artist"
 
+    # ⚡️ Fast-Track: vault, then @MusicsHuntersbot cloud leech (avoids yt-dlp bot checks)
+    from core.services.telegram_leech_service import telegram_leech_service
+    existing, match_type = telegram_leech_service.find_existing_in_vault(
+        youtube_id=vid, title=title, artist=artist
+    )
+    if existing and (existing.get('file_id') or existing.get('storage_message_id')):
+        logger.info(f"⚡️ [Fast-Track] Instant vault delivery for YouTube '{title}' via {match_type}")
+        delivered = await deliver_instant_cached_track(update, context, existing, status_msg)
+        if delivered:
+            return
+
+    userbot_status = telegram_leech_service.get_status()
+    if userbot_status.get('is_connected') and not telegram_leech_service.leech_already_exhausted(url):
+        try:
+            await status_msg.edit_text(
+                f"⚡️ Fetching *{title}* via Cloud Engine...",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        except Exception:
+            pass
+        leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
+            url, title=title, artist=artist, youtube_id=vid
+        )
+        if leech_ok and leech_data.get('file_id'):
+            delivered = await deliver_instant_cached_track(update, context, leech_data, status_msg)
+            if delivered:
+                return
+        logger.info(f"YouTube cloud leech skipped/failed ({leech_reason}), falling back to yt-dlp...")
+
     await dispatch_to_huey(update, context, vid, title, artist, status_msg)
 
     # ۳. اگر ویدیو عضوی از یک پلی‌لیست بود، دکمه دانلود اختیاری کل پلی‌لیست ارسال شود
@@ -1371,10 +1400,16 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "#cloud_leech" in caption_text:
         try:
             parts = caption_text.split()
-            # caption format: #cloud_leech <spotify_id> <target_channel_id>
+            # caption format: #cloud_leech <spotify_id|none> <target_channel_id> [yt:<youtube_id>]
             spotify_id = parts[1] if len(parts) > 1 and parts[1] != 'none' else None
             target_ch = parts[2] if len(parts) > 2 and parts[2] != 'none' else Config.STORAGE_CHANNEL_ID
             dest_channel = target_ch or Config.STORAGE_CHANNEL_ID
+            youtube_id = None
+            for token in parts[3:]:
+                if token.startswith('yt:'):
+                    youtube_id = token[3:] or None
+                    break
+            vault_youtube_id = youtube_id or (f"sp_{spotify_id}" if spotify_id else None)
 
             # Extract performer & title safely
             raw_title = getattr(audio, 'title', None)
@@ -1396,7 +1431,9 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"⚡️ Route: #cloud_leech\n"
             )
             if spotify_id:
-                channel_caption += f"🆔 SP: {spotify_id}\n🆔 YT: sp_{spotify_id}\n"
+                channel_caption += f"🆔 SP: {spotify_id}\n"
+            if vault_youtube_id:
+                channel_caption += f"🆔 YT: {vault_youtube_id}\n"
             channel_caption += (
                 f"👤 Artist: {clean_performer}\n"
                 f"💽 Title: {clean_title}"
@@ -1407,7 +1444,12 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with sqlite3.connect(Config.DATABASE_URI) as conn:
                 conn.row_factory = sqlite3.Row
                 existing = None
-                if spotify_id:
+                if youtube_id:
+                    existing = conn.execute(
+                        "SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL",
+                        (youtube_id,),
+                    ).fetchone()
+                if not existing and spotify_id:
                     existing = conn.execute(
                         "SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL", 
                         (spotify_id,)
@@ -1458,7 +1500,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     getattr(audio, 'duration', 0) or 0,
                     getattr(audio, 'file_size', 0) or 0,
                     thumb_file_id,
-                    f"sp_{spotify_id}" if spotify_id else None,
+                    vault_youtube_id,
                     spotify_id,
                     storage_msg_id
                 ))
@@ -1470,6 +1512,14 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             delivered_at = CURRENT_TIMESTAMP
                         WHERE (spotify_url LIKE ? OR spotify_url LIKE ?) AND status != 'completed'
                     """, (f"%{spotify_id}%", f"%{spotify_id}"))
+                elif youtube_id:
+                    conn.execute("""
+                        UPDATE campaign_tracks
+                        SET status = 'completed',
+                            error_msg = 'Rescued via Telegram Leech',
+                            delivered_at = CURRENT_TIMESTAMP
+                        WHERE youtube_id = ? AND status != 'completed'
+                    """, (youtube_id,))
                 conn.commit()
 
             logger.info(f"⚡️ [CloudLeechRelay] Stored '{clean_title}' by '{clean_performer}' in {dest_channel} (Msg ID: {storage_msg_id})")

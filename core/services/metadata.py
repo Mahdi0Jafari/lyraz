@@ -175,7 +175,7 @@ class MetadataOrchestrator:
                 'socket_timeout': 5,
                 'extractor_args': {
                     'youtube': {'player_client': ['android', 'ios', 'mweb', 'web']},
-                    'youtubepot-bgutilhttp': {'base_url': ['http://Lyraz_pot:4416', 'http://pot:4416', 'http://172.17.0.1:4416', 'http://127.0.0.1:4416']}
+                    'youtubepot-bgutilhttp': {'base_url': ['http://pot:4416', 'http://Lyraz_pot:4416', 'http://172.17.0.1:4416', 'http://127.0.0.1:4416']}
                 }
             }
             if os.path.exists(Config.YT_COOKIES_PATH):

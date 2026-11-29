@@ -18,6 +18,14 @@ from mutagen.id3 import ID3, APIC, USLT, SYLT, TIT2, TPE1, error
 
 logger = logging.getLogger(__name__)
 
+# Compose DNS uses the service name `pot`. Lyraz_pot is only the local container_name.
+_POT_BASE_URLS = [
+    'http://pot:4416',
+    'http://Lyraz_pot:4416',
+    'http://172.17.0.1:4416',
+    'http://127.0.0.1:4416',
+]
+
 class YouTubeService:
     def __init__(self, download_sub_dir="yt_cache"):
         # مسیر دانلود در پوشه instance
@@ -278,7 +286,7 @@ class YouTubeService:
                         'player_client': ['android', 'ios', 'mweb', 'web'],
                     },
                     'youtubepot-bgutilhttp': {
-                        'base_url': ['http://Lyraz_pot:4416', 'http://pot:4416', 'http://172.17.0.1:4416', 'http://127.0.0.1:4416']
+                        'base_url': list(_POT_BASE_URLS)
                     }
                 }
             }
@@ -489,7 +497,9 @@ class YouTubeService:
         for source in sources:
             output_template = os.path.join(self.download_dir, f"{video_id}.%(ext)s")
             ydl_opts = {
-                'format': 'ba/ba*',
+                # bestaudio first; fall back to progressive muxed streams (itag 18)
+                # when YouTube's SABR experiment hides pure audio formats.
+                'format': 'bestaudio/best',
                 'outtmpl': output_template,
                 'quiet': True,
                 'no_warnings': True,
@@ -507,7 +517,7 @@ class YouTubeService:
                         'player_client': ['tv_downgraded', 'web_embedded', 'mweb', 'web', 'android', 'ios'],
                     },
                     'youtubepot-bgutilhttp': {
-                        'base_url': ['http://Lyraz_pot:4416']
+                        'base_url': list(_POT_BASE_URLS)
                     }
                 },
                 'postprocessors': [
@@ -631,7 +641,7 @@ class YouTubeService:
             'ignoreerrors': True,
             'extractor_args': {
                 'youtube': {'player_client': ['mweb', 'web']},
-                'youtubepot-bgutilhttp': {'base_url': ['http://Lyraz_pot:4416', 'http://pot:4416', 'http://172.17.0.1:4416', 'http://127.0.0.1:4416']}
+                'youtubepot-bgutilhttp': {'base_url': list(_POT_BASE_URLS)}
             }
         }
         if os.path.exists(Config.YT_COOKIES_PATH) and os.path.getsize(Config.YT_COOKIES_PATH) > 50:

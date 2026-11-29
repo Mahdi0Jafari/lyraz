@@ -2,10 +2,9 @@
 """
 Lyraz Telegram Cloud Leech Service.
 Supports direct MTProto web authentication via Admin Panel, dynamic StringSession
-storage in SQLite settings table, and a multi-bot pool ordered by measured
-reply speed: @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, then
-@deezload2bot. A bot is only in the pool if a raw Spotify link comes back
-as an audio file.
+storage in SQLite settings table, and source-specific bot pools:
+Spotify -> @MusicsHuntersbot, @SpotSeekBot, @DeezerMusicBot, @deezload2bot.
+YouTube -> @MusicsHuntersbot only (live-tested; the others refuse YT links).
 """
 
 import os
@@ -46,6 +45,10 @@ _PROGRESS_RE = re.compile(
 )
 _TOKEN_RE = re.compile(r"[a-z0-9]{4,}")
 _TOKEN_STOP = {"feat", "featuring", "with", "from", "this", "that", "track", "official", "audio", "video"}
+_YT_ID_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|embed/|live/)|[?&]v=)([0-9A-Za-z_-]{11})"
+)
+_SPOTIFY_TRACK_RE = re.compile(r"track/([a-zA-Z0-9]+)")
 
 class TelegramLeechService:
     # handle, click the first inline button (only deezload answers that way)
@@ -54,6 +57,10 @@ class TelegramLeechService:
         ("@SpotSeekBot", False),
         ("@DeezerMusicBot", False),
         ("@deezload2bot", True),
+    )
+    # Live-tested: only MusicsHuntersbot returns an audio file for a raw YouTube URL.
+    YOUTUBE_BOT_POOL = (
+        ("@MusicsHuntersbot", False),
     )
     PRIMARY_BOT = BOT_POOL[0][0]
     BACKUP_BOT = BOT_POOL[1][0]
@@ -404,21 +411,48 @@ class TelegramLeechService:
             return True
         return bool(expected & found)
 
+    @staticmethod
+    def parse_youtube_id(url_or_id):
+        if not url_or_id:
+            return None
+        text = str(url_or_id).strip()
+        if re.fullmatch(r"[0-9A-Za-z_-]{11}", text) and not text.startswith("sc_"):
+            return text
+        match = _YT_ID_RE.search(text)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def parse_spotify_id(url):
+        if not url:
+            return None
+        match = _SPOTIFY_TRACK_RE.search(url)
+        return match.group(1) if match else None
+
     @classmethod
-    async def leech_track(cls, spotify_url, target_channel_id=None, title=None, artist=None):
+    def _bot_pool_for(cls, media_url, youtube_id=None):
+        if youtube_id or cls.parse_youtube_id(media_url):
+            return cls.YOUTUBE_BOT_POOL
+        return cls.BOT_POOL
+
+    @classmethod
+    async def leech_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None):
         """
-        واکشی ابری قطعه موزیک با لینک اسپاتیفای و کپی مستقیم در کانال استوریج تلگرام
-        بدون دانلود فیزیکی روی سرور یا مصرف پهنای باند.
+        Cloud-fetch a track from a Spotify or YouTube link via the Telegram bot pool,
+        then relay it to the official Lyraz bot for storage. No server bandwidth.
         """
-        m_sp = re.search(r'track/([a-zA-Z0-9]+)', spotify_url)
-        spotify_id = m_sp.group(1) if m_sp else None
+        spotify_id = cls.parse_spotify_id(media_url)
+        youtube_id = youtube_id or cls.parse_youtube_id(media_url)
 
         # ⚡️ Deduplication Gate 1: Check if already stored in database channel
-        if spotify_id:
-            existing, match_type = cls.find_existing_in_vault(spotify_id=spotify_id)
-            if existing:
-                logger.info(f"[LeechEngine] Duplicate prevented: '{existing['title']}' already in vault via {match_type} (Storage Msg ID: {existing['storage_message_id']})")
-                return True, existing
+        existing, match_type = cls.find_existing_in_vault(
+            spotify_id=spotify_id,
+            youtube_id=youtube_id,
+            title=title,
+            artist=artist,
+        )
+        if existing:
+            logger.info(f"[LeechEngine] Duplicate prevented: '{existing['title']}' already in vault via {match_type} (Storage Msg ID: {existing['storage_message_id']})")
+            return True, existing
 
         dest_channel = target_channel_id or Config.STORAGE_CHANNEL_ID
         if not dest_channel:
@@ -432,18 +466,19 @@ class TelegramLeechService:
         start_time = time.time()
         audio_msg = None
         used_bot = None
+        bot_pool = cls._bot_pool_for(media_url, youtube_id)
 
         cls._is_user_busy = True
         try:
             async with cls._get_leech_lock():
-                window = cls.LEECH_SLOW_SECONDS if cls._silence_passes(spotify_url) >= 1 else cls.LEECH_FAST_SECONDS
+                window = cls.LEECH_SLOW_SECONDS if cls._silence_passes(media_url) >= 1 else cls.LEECH_FAST_SECONDS
                 steps = max(1, int(window / cls.LEECH_POLL_SECONDS))
                 outcomes = []
 
                 async def _take_audio(bot_handle, click_button):
                     nonlocal audio_msg, used_bot
-                    logger.info(f"[LeechEngine] Querying {bot_handle} for {spotify_url} ({window:.0f}s)...")
-                    sent_req = await client.send_message(bot_handle, spotify_url)
+                    logger.info(f"[LeechEngine] Querying {bot_handle} for {media_url} ({window:.0f}s)...")
+                    sent_req = await client.send_message(bot_handle, media_url)
                     for _ in range(steps):
                         await asyncio.sleep(cls.LEECH_POLL_SECONDS)
                         recent = await client.get_messages(bot_handle, limit=5)
@@ -469,7 +504,7 @@ class TelegramLeechService:
                                 return "rejected"
                     return "silence"
 
-                for bot_handle, click_button in cls.BOT_POOL:
+                for bot_handle, click_button in bot_pool:
                     outcome = await _take_audio(bot_handle, click_button)
                     if outcome == "audio":
                         break
@@ -483,31 +518,37 @@ class TelegramLeechService:
 
                 # 3. Extract metadata
                 doc = audio_msg.document or audio_msg.audio
-                title = "Unknown Track"
+                file_title = "Unknown Track"
                 performer = "Unknown Artist"
                 duration = 0
                 for attr in getattr(doc, 'attributes', []):
                     if hasattr(attr, 'title') and attr.title:
-                        title = attr.title
+                        file_title = attr.title
                     if hasattr(attr, 'performer') and attr.performer:
                         performer = attr.performer
                     if hasattr(attr, 'duration') and attr.duration:
                         duration = attr.duration
 
-                # 4. Pure Telegram Cloud relay to official Lyraz Bot (Zero Server Bandwidth)
-                m_sp = re.search(r'track/([a-zA-Z0-9]+)', spotify_url)
-                spotify_id = m_sp.group(1) if m_sp else None
+                # Prefer the caller's labels when the bot returns a messy filename-like tag.
+                if title:
+                    file_title = title
+                if artist:
+                    performer = artist
 
+                # 4. Pure Telegram Cloud relay to official Lyraz Bot (Zero Server Bandwidth)
                 bot_handle = (Config.BOT_USERNAME or 'LyrazBot').lstrip('@')
                 if not cls._bot_entity:
                     cls._bot_entity = await client.get_entity(bot_handle)
                 bot_entity = cls._bot_entity
+                # caption: #cloud_leech <spotify_id|none> <channel> [yt:<youtube_id>]
                 relay_caption = f"#cloud_leech {spotify_id or 'none'} {dest_channel}"
+                if youtube_id:
+                    relay_caption += f" yt:{youtube_id}"
                 
-                logger.info(f"[LeechEngine] Relaying '{title}' cloud-to-cloud to @{bot_handle} (Zero download)...")
+                logger.info(f"[LeechEngine] Relaying '{file_title}' cloud-to-cloud to @{bot_handle} (Zero download)...")
                 await client.send_file(bot_entity, audio_msg.media, caption=relay_caption)
                 
-                # Anti-flood breathing room for DeezerBot before next track
+                # Anti-flood breathing room before next track
                 await asyncio.sleep(0.8)
 
             # 5. Wait for official Bot to copy audio to storage channel & save in SQLite (fast 0.15s polling)
@@ -516,15 +557,21 @@ class TelegramLeechService:
                 await asyncio.sleep(0.15)
                 with sqlite3.connect(Config.DATABASE_URI) as conn:
                     conn.row_factory = sqlite3.Row
-                    if spotify_id:
+                    row = None
+                    if youtube_id:
+                        row = conn.execute(
+                            "SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL",
+                            (youtube_id,),
+                        ).fetchone()
+                    if not row and spotify_id:
                         row = conn.execute(
                             "SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL", 
                             (spotify_id,)
                         ).fetchone()
-                    else:
+                    if not row:
                         row = conn.execute(
                             "SELECT * FROM tracks WHERE title = ? AND performer = ? AND storage_message_id IS NOT NULL", 
-                            (title, performer)
+                            (file_title, performer)
                         ).fetchone()
                     if row:
                         found_track = dict(row)
@@ -549,6 +596,7 @@ class TelegramLeechService:
                 "file_unique_id": found_track['file_unique_id'],
                 "storage_message_id": found_track['storage_message_id'],
                 "spotify_id": spotify_id,
+                "youtube_id": youtube_id or found_track.get('youtube_id'),
                 "elapsed": elapsed,
                 "provider": used_bot
             }
@@ -566,13 +614,13 @@ class TelegramLeechService:
             cls._is_user_busy = False
 
     @classmethod
-    async def ingest_and_register_track(cls, spotify_url, target_channel_id=None, title=None, artist=None, youtube_id=None):
+    async def ingest_and_register_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None):
         """
         Leech track via userbot, relay to official Lyraz Bot, and register in database tracks table.
-        Checks vault first to avoid re-uploading duplicates to storage channel.
+        Accepts a Spotify or YouTube URL. Checks vault first to avoid re-uploading duplicates.
         """
-        m = re.search(r'track/([a-zA-Z0-9]+)', spotify_url)
-        spotify_id = m.group(1) if m else None
+        spotify_id = cls.parse_spotify_id(media_url)
+        youtube_id = youtube_id or cls.parse_youtube_id(media_url)
 
         # ⚡️ Deduplication Gate 2: Check vault by spotify_id, youtube_id, or title+artist
         existing, match_type = cls.find_existing_in_vault(
@@ -589,7 +637,7 @@ class TelegramLeechService:
                     conn.commit()
 
             # Mark completed in campaign_tracks
-            if spotify_id or spotify_url:
+            if spotify_id or media_url:
                 with sqlite3.connect(Config.DATABASE_URI) as conn:
                     conn.execute("""
                         UPDATE campaign_tracks 
@@ -597,25 +645,24 @@ class TelegramLeechService:
                             error_msg = 'Resolved via existing vault match',
                             delivered_at = CURRENT_TIMESTAMP
                         WHERE (spotify_url = ? OR spotify_url LIKE ?) AND status != 'completed'
-                    """, (spotify_url, f"%{spotify_id}%"))
+                    """, (media_url, f"%{spotify_id}%"))
                     conn.commit()
 
             logger.info(f"[LeechEngine] Duplicate resolved from vault via {match_type}: '{existing['title']}' (Storage Msg: {existing['storage_message_id']})")
             return True, existing, "cached"
 
-        ok, res = await cls.leech_track(spotify_url, target_channel_id, title=title, artist=artist)
+        ok, res = await cls.leech_track(
+            media_url, target_channel_id, title=title, artist=artist, youtube_id=youtube_id
+        )
         if not ok:
-            cls._stamp_leech_result(spotify_url, res)
+            cls._stamp_leech_result(media_url, res)
             return False, res, "leech_failed"
 
         return True, res, "ingested"
 
     @staticmethod
     def _spotify_id_from_url(spotify_url):
-        if not spotify_url:
-            return None
-        match = re.search(r"track/([a-zA-Z0-9]+)", spotify_url)
-        return match.group(1) if match else None
+        return TelegramLeechService.parse_spotify_id(spotify_url)
 
     @classmethod
     def _open_campaign_rows(cls, conn, spotify_url):
