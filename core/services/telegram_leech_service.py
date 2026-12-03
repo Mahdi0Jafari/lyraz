@@ -470,8 +470,22 @@ class TelegramLeechService:
         return match.group(1) if match else None
 
     @classmethod
+    def _is_youtube_media_url(cls, media_url):
+        """True only when the URL we send to bots is YouTube — not a catalog youtube_id on a Spotify row."""
+        return bool(cls.parse_youtube_id(media_url)) and not bool(cls.parse_spotify_id(media_url))
+
+    @classmethod
     def _bot_pool_for(cls, media_url, youtube_id=None):
-        if youtube_id or cls.parse_youtube_id(media_url):
+        # Pool follows the link we paste into bots. A Spotify campaign row often also
+        # has a catalog youtube_id; that must NOT shrink the pool to Hunters-only,
+        # or a Hunters Spotify rate-limit makes every rescue look instantly silent.
+        if cls.parse_spotify_id(media_url):
+            pool = list(cls.BOT_POOL)
+            sticky = cls._sticky_spotify_bot
+            if sticky:
+                pool.sort(key=lambda item: 0 if item[0] == sticky else 1)
+            return tuple(pool)
+        if cls._is_youtube_media_url(media_url) or (youtube_id and not cls.parse_spotify_id(media_url)):
             return cls.YOUTUBE_BOT_POOL
         pool = list(cls.BOT_POOL)
         sticky = cls._sticky_spotify_bot
@@ -574,19 +588,23 @@ class TelegramLeechService:
 
                 # Keep failover controlled: avoid blasting all bots, but allow an extra
                 # fallback attempt when early bots are inconclusive.
-                attempt_cap = 1 if youtube_id else cls.MAX_SPOTIFY_BOT_ATTEMPTS
-                fallback_cap = 1 if youtube_id else min(len(bot_pool), cls.MAX_SPOTIFY_FALLBACK_ATTEMPTS)
+                youtube_url = cls._is_youtube_media_url(media_url)
+                attempt_cap = 1 if youtube_url else cls.MAX_SPOTIFY_BOT_ATTEMPTS
+                fallback_cap = 1 if youtube_url else min(len(bot_pool), cls.MAX_SPOTIFY_FALLBACK_ATTEMPTS)
                 attempts = 0
                 for bot_handle, click_button in bot_pool:
                     if attempts >= attempt_cap:
-                        if youtube_id or attempt_cap >= fallback_cap:
+                        if youtube_url or attempt_cap >= fallback_cap:
                             break
                         inconclusive = all(item in ("rejected", "silence", "cooled") for item in outcomes) if outcomes else False
                         saw_rate_limit = any(item == "rate_limited" for item in outcomes)
                         # Escalate to one extra bot only when the first window did not
-                        # produce a clear permanent miss and did not hit active throttling.
-                        if inconclusive and not saw_rate_limit:
+                        # produce a clear permanent miss. Rate-limit on one bot should
+                        # still allow other Spotify fallbacks (SpotSeek/deezload).
+                        if inconclusive or saw_rate_limit:
                             attempt_cap = fallback_cap
+                            if attempts >= attempt_cap:
+                                break
                         else:
                             break
                     if cls._bot_is_cooled(bot_handle):
@@ -596,7 +614,7 @@ class TelegramLeechService:
                     attempts += 1
                     outcome = await _take_audio(bot_handle, click_button)
                     if outcome == "audio":
-                        if not youtube_id:
+                        if not youtube_url:
                             cls._sticky_spotify_bot = bot_handle
                         break
                     if outcome == "rate_limited":
@@ -607,7 +625,11 @@ class TelegramLeechService:
                     logger.warning(f"[LeechEngine] {bot_handle} returned {outcome}.")
 
                 if not audio_msg or not (audio_msg.document or audio_msg.audio):
-                    if outcomes and any(item == "rate_limited" for item in outcomes):
+                    if outcomes and all(item == "cooled" for item in outcomes):
+                        return False, "Telegram bots rate-limited; try again later."
+                    if outcomes and any(item == "rate_limited" for item in outcomes) and not any(
+                        item in ("silence", "rejected") for item in outcomes
+                    ):
                         return False, "Telegram bots rate-limited; try again later."
                     if outcomes and all(item == "rejected" for item in outcomes):
                         return False, "No audio file received from Telegram bots."
