@@ -805,22 +805,32 @@ class CatalogAutopilotService:
                     import asyncio
                     # اجرای بچ کوچک ۳ تایی در هر تیک ۳ دقیقه‌ای به صورت امن و پس‌زمینه
                     loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
                     try:
                         async def _safe_rescue():
                             try:
                                 await telegram_leech_service.rescue_failed_batch(batch_size=3)
                             finally:
-                                client = telegram_leech_service._active_client
-                                if client and client.is_connected():
-                                    try:
-                                        await client.disconnect()
-                                    except Exception:
-                                        pass
-                                telegram_leech_service._active_client = None
-                                telegram_leech_service._bot_entity = None
+                                await telegram_leech_service.release_client()
+
                         loop.run_until_complete(_safe_rescue())
                     finally:
+                        # Drain Telethon keepalive/recv tasks before closing the loop.
+                        # Closing with pending MTProto tasks produced the prod spam:
+                        # "Event loop is closed" / "Task was destroyed but it is pending!".
+                        try:
+                            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                            for task in pending:
+                                task.cancel()
+                            if pending:
+                                loop.run_until_complete(
+                                    asyncio.gather(*pending, return_exceptions=True)
+                                )
+                            loop.run_until_complete(loop.shutdown_asyncgens())
+                        except Exception:
+                            pass
                         loop.close()
+                        asyncio.set_event_loop(None)
                 except Exception as rescue_err:
                     logger.warning(f"[Autopilot Tick] Telegram cloud auto-rescue error: {rescue_err}")
 

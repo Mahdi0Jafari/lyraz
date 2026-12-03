@@ -615,18 +615,41 @@ def ingest_artist_campaign_task(campaign_id, tracks, artist_name, target_channel
 # 🎧 MAIN TASK: SINGLE TRACK DOWNLOAD
 # ==========================================
 
+def _run_coro_cleanly(coro):
+    """Run an async body on a fresh loop and drain Telethon leftovers before close."""
+    from core.services.telegram_leech_service import telegram_leech_service
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        async def _wrapped():
+            try:
+                return await coro
+            finally:
+                await telegram_leech_service.release_client()
+
+        return loop.run_until_complete(_wrapped())
+    finally:
+        try:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        loop.close()
+        asyncio.set_event_loop(None)
+
+
 @huey.task()
 def download_and_process_track(video_id, title, artist, user_id, user_first_name, session_token, chat_id, message_id, quality=None, cover_url=None, duration=None, log_id=None, target_channel_id=None, priority=None, spotify_url=None, **kwargs):
     """ورکر تسک برای دانلود و پردازش یک آهنگ (Non-blocking)"""
     logger.info(f"🚀 Task Started: {title} ({video_id})")
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(
-            _async_logic(video_id, title, artist, user_id, user_first_name, session_token, chat_id, message_id, quality, cover_url=cover_url, duration=duration, log_id=log_id, target_channel_id=target_channel_id, spotify_url=spotify_url)
-        )
-    finally:
-        loop.close()
+    _run_coro_cleanly(
+        _async_logic(video_id, title, artist, user_id, user_first_name, session_token, chat_id, message_id, quality, cover_url=cover_url, duration=duration, log_id=log_id, target_channel_id=target_channel_id, spotify_url=spotify_url)
+    )
 
 async def _async_logic(video_id, title, artist, user_id, user_first_name, session_token, chat_id, message_id, quality=None, is_batch=False, cover_url=None, duration=None, log_id=None, target_channel_id=None, spotify_url=None):
     """
@@ -1041,14 +1064,9 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
 @huey.task()
 def download_playlist_batch(tracks, playlist_name, cover_url, user_id, user_first_name, session_token, chat_id, message_id, quality=None):
     logger.info(f"🗂 Starting Batch Download: {playlist_name} ({len(tracks)} tracks)")
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(
-            _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_first_name, session_token, chat_id, message_id, quality)
-        )
-    finally:
-        loop.close()
+    _run_coro_cleanly(
+        _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_first_name, session_token, chat_id, message_id, quality)
+    )
 
 async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_first_name, session_token, chat_id, message_id, quality):
     local_bot = get_bot_instance()

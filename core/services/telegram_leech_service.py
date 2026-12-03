@@ -147,9 +147,9 @@ class TelegramLeechService:
         except RuntimeError:
             curr_loop = None
 
-        if (cls._active_client and 
-            cls._active_session_str == session_str and 
-            cls._active_loop == curr_loop and 
+        if (cls._active_client and
+            cls._active_session_str == session_str and
+            cls._active_loop == curr_loop and
             cls._active_client.is_connected()):
             try:
                 if await cls._active_client.is_user_authorized():
@@ -159,31 +159,29 @@ class TelegramLeechService:
 
         lock = cls._get_lock()
         async with lock:
-            if (cls._active_client and 
-                cls._active_session_str == session_str and 
-                cls._active_loop == curr_loop and 
+            if (cls._active_client and
+                cls._active_session_str == session_str and
+                cls._active_loop == curr_loop and
                 cls._active_client.is_connected()):
                 return cls._active_client, None
 
+            # Telethon clients are bound to the loop they were created on.
+            # Never await disconnect() from a different/closed loop — that is
+            # what flooded prod with "Event loop is closed" after each rescue tick.
             if cls._active_client:
-                if cls._active_loop and cls._active_loop.is_running() and cls._active_loop != curr_loop:
-                    cls._active_client = None
-                    cls._bot_entity = None
-                else:
+                if cls._active_loop is curr_loop:
                     try:
                         await cls._active_client.disconnect()
                     except Exception:
                         pass
-                    cls._active_client = None
-                    cls._bot_entity = None
+                cls._drop_client_refs()
 
             try:
                 client = TelegramClient(StringSession(session_str), int(api_id), str(api_hash).strip())
                 await client.connect()
                 if not await client.is_user_authorized():
                     await client.disconnect()
-                    cls._active_client = None
-                    cls._bot_entity = None
+                    cls._drop_client_refs()
                     return None, "Userbot session is unauthorized or expired."
 
                 cls._active_client = client
@@ -193,6 +191,31 @@ class TelegramLeechService:
             except Exception as e:
                 logger.error(f"[LeechEngine] Failed to connect persistent userbot client: {e}")
                 return None, str(e)
+
+    @classmethod
+    def _drop_client_refs(cls):
+        cls._active_client = None
+        cls._active_session_str = None
+        cls._active_loop = None
+        cls._bot_entity = None
+        cls._bot_entity_handle = None
+
+    @classmethod
+    async def release_client(cls):
+        """Disconnect the warm client on the current loop before the loop is closed."""
+        client = cls._active_client
+        if not client:
+            return
+        try:
+            curr_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            curr_loop = None
+        if cls._active_loop is curr_loop and client.is_connected():
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        cls._drop_client_refs()
 
     @staticmethod
     def _get_db_settings():
@@ -352,15 +375,7 @@ class TelegramLeechService:
                 WHERE id = 1
             """)
             conn.commit()
-        if cls._active_client:
-            try:
-                curr_loop = asyncio.get_event_loop()
-                if curr_loop and curr_loop.is_running():
-                    curr_loop.create_task(cls._active_client.disconnect())
-            except Exception:
-                pass
-        cls._active_client = None
-        cls._bot_entity = None
+        cls._drop_client_refs()
         logger.info("Userbot session cleared from database.")
         return True
 
@@ -690,13 +705,7 @@ class TelegramLeechService:
 
         except Exception as e:
             logger.error(f"[LeechEngine] Leech error: {e}")
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            cls._active_client = None
-            cls._bot_entity = None
-            cls._bot_entity_handle = None
+            await cls.release_client()
             return False, f"Cloud leech error: {str(e)}"
         finally:
             cls._is_user_busy = False
@@ -865,7 +874,9 @@ class TelegramLeechService:
                                 )
                                 logged_miss = True
                         else:
-                            msg = f"{reason} [leech_silent:{attempt}]"
+                            # Stamp leech_at so rescue SQL cools down — without it,
+                            # silent:1 tracks were retried every autopilot tick (~3 min).
+                            msg = f"{reason} [leech_silent:{attempt}] [leech_at:{now}]"
                     elif relay_timeout:
                         found = _LEECH_TRIES_RE.search(prev)
                         attempt = int(found.group(1)) + 1 if found else 1
