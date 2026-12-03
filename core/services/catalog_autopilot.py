@@ -300,19 +300,27 @@ class CatalogAutopilotService:
                 }
             }
 
-    def launch_artist_campaign(self, spotify_id, target_channel_id=None):
-        """راه‌اندازی فوری کمپین استخراج و دانلود دیسکوگرافی یک خواننده از اسپاتیفای"""
-        # ۱. واکشی دیسکوگرافی از اسپاتیفای با سقف ایمن ۲۵۰ قطعه
-        disco = spotify_extractor.fetch_artist_discography(spotify_id, max_limit=250)
+    def launch_artist_campaign(self, spotify_id, target_channel_id=None, mode="top", max_limit=None):
+        """
+        Launch an artist campaign from Spotify.
+        mode='top' (default): /artists/{id}/top-tracks — demand-first, used by autopilot.
+        mode='full': full discography (admin/manual deep fills only).
+        """
+        if mode == "full":
+            limit = max_limit or 250
+            disco = spotify_extractor.fetch_artist_discography(spotify_id, max_limit=limit)
+        else:
+            limit = max_limit or 30
+            disco = spotify_extractor.fetch_artist_top_tracks(spotify_id, max_limit=limit)
         if not disco or not disco.get("tracks"):
-            raise ValueError("Could not extract discography or artist has no tracks.")
+            raise ValueError("Could not extract artist tracks from Spotify.")
 
         artist_name = disco["artist_name"]
         avatar_url = disco.get("artist_image")
         spotify_url = disco.get("artist_url")
         tracks = disco["tracks"]
-        if len(tracks) > 250:
-            tracks = tracks[:250]
+        if limit and len(tracks) > limit:
+            tracks = tracks[:limit]
 
         target_ch = target_channel_id if target_channel_id and str(target_channel_id) != str(Config.STORAGE_CHANNEL_ID) else None
         
@@ -395,12 +403,14 @@ class CatalogAutopilotService:
                 "duration": t.get("duration_seconds"),
                 "search_query": f"{t.get('artist_string')} {t.get('title')}"
             })
-        # تزریق ۳۵ قطعه برتر پلی‌لیست برای پردازش سریع و روان بدون مسدودی صف
-        batch_tracks = formatted_tracks[:35]
+        # Demand-first playlist drip: enough hits without flooding the worker like discography.
+        playlist_batch = 50
+        batch_tracks = formatted_tracks[:playlist_batch]
+        source_label = f"pl:{playlist_id}"
         res = crawler_service.ingest_tracks_one_by_one(
             batch_tracks,
-            source_label=f"pl:{pl_data.get('title', 'playlist')[:15]}",
-            max_limit=35
+            source_label=source_label,
+            max_limit=playlist_batch
         )
 
         # ذخیره متادیتای کاور پلی‌لیست
@@ -416,7 +426,7 @@ class CatalogAutopilotService:
             conn.execute("""
                 INSERT OR REPLACE INTO playlist_meta (source, title, image_url, spotify_id)
                 VALUES (?, ?, ?, ?)
-            """, (f"pl:{pl_data.get('title', 'playlist')[:15]}", pl_data.get('title'), pl_data.get('image'), playlist_id))
+            """, (source_label, pl_data.get('title'), pl_data.get('image'), playlist_id))
             conn.commit()
 
         # پاکسازی کش فید رادار
@@ -637,8 +647,7 @@ class CatalogAutopilotService:
                 data = spotify_extractor.api_get(f"{API_BASE}/search", params={"q": q, "type": "playlist", "limit": 15})
                 for p in data.get("playlists", {}).get("items", []):
                     if p and p.get("id") and p["id"] not in candidates:
-                        pl_title = p.get("name") or "playlist"
-                        source_label = f"pl:{pl_title[:15]}"
+                        source_label = f"pl:{p['id']}"
                         if source_label not in existing_sources:
                             candidates[p["id"]] = p
                             if len(candidates) >= limit_needed:
@@ -653,7 +662,7 @@ class CatalogAutopilotService:
                 for p in raw_radar.get("playlists", []):
                     if p and p.get("id") and p["id"] not in candidates:
                         pl_title = p.get("title") or "playlist"
-                        source_label = f"pl:{pl_title[:15]}"
+                        source_label = f"pl:{p['id']}"
                         if source_label not in existing_sources:
                             candidates[p["id"]] = {
                                 "id": p["id"],
@@ -900,7 +909,7 @@ class CatalogAutopilotService:
                 return
 
             # ==========================================
-            # 🎯 POOL 1: حفظ پایدار ۱۰ آرتیست فعال در صف
+            # 🎯 POOL 1: آرتیست‌ها با تاپ‌ترک (نه دیسکوگرافی کامل)
             # ==========================================
             # به‌روزرسانی آنی کمپین‌هایی که تمام قطعاتشان پردازش شده تا از صف فعال خارج شوند
             conn.execute("""
@@ -920,16 +929,20 @@ class CatalogAutopilotService:
                 WHERE ac.status = 'processing' AND ct.status IN ('queued', 'downloading')
             """).fetchone()[0]
 
-            TARGET_ACTIVE_ARTISTS = 10
+            # Demand-first: fewer artists, each only top-tracks (~30), playlists carry more volume.
+            TARGET_ACTIVE_ARTISTS = 4
             needed_artists = max(0, TARGET_ACTIVE_ARTISTS - active_artists_count)
 
             if needed_artists > 0:
                 top_artists = self._discover_top_spotify_artists_dynamically(existing_sp_ids, existing_names, limit_needed=needed_artists)
                 for c_art in top_artists:
                     followers = (c_art.get("followers") or {}).get("total", 0)
-                    logger.info(f"👑 [Autopilot Active Pool: 10 Artists] Launching {c_art['name']} ({followers:,} followers) to maintain 10 active pool...")
+                    logger.info(
+                        f"👑 [Autopilot Artist Top-Tracks] Launching {c_art['name']} "
+                        f"({followers:,} followers) mode=top"
+                    )
                     try:
-                        self.launch_artist_campaign(c_art["id"])
+                        self.launch_artist_campaign(c_art["id"], mode="top", max_limit=30)
                         existing_sp_ids.add(c_art["id"])
                         existing_names.add((c_art.get("name") or "").lower().strip())
                     except Exception as e:
@@ -946,14 +959,14 @@ class CatalogAutopilotService:
                             pass
 
             # ==========================================
-            # 🎯 POOL 2: حفظ پایدار ۶ پلی‌لیست فعال در صف
+            # 🎯 POOL 2: پلی‌لیست‌ها وزن اصلی vault
             # ==========================================
             active_pl_count = conn.execute("""
                 SELECT COUNT(DISTINCT source) FROM ingestion_logs 
                 WHERE source LIKE 'pl:%' AND status IN ('queued', 'downloading')
             """).fetchone()[0]
 
-            TARGET_ACTIVE_PLAYLISTS = 6
+            TARGET_ACTIVE_PLAYLISTS = 10
             needed_playlists = max(0, TARGET_ACTIVE_PLAYLISTS - active_pl_count)
 
             if needed_playlists > 0:
@@ -961,16 +974,23 @@ class CatalogAutopilotService:
                     SELECT DISTINCT source FROM ingestion_logs 
                     WHERE source LIKE 'pl:%' AND (status IN ('queued', 'downloading') OR created_at > datetime('now', '-24 hours'))
                 """).fetchall())
+                # Also treat playlist_meta spotify ids as already launched.
+                for row in conn.execute("SELECT spotify_id FROM playlist_meta WHERE spotify_id IS NOT NULL").fetchall():
+                    if row[0]:
+                        existing_sources.add(f"pl:{row[0]}")
                 top_playlists = self._discover_top_spotify_playlists_dynamically(existing_sources, limit_needed=needed_playlists * 2)
                 launched_count = 0
                 for c_pl in top_playlists:
                     if launched_count >= needed_playlists:
                         break
                     pl_name = c_pl.get("name") or "Playlist"
-                    logger.info(f"🎧 [Autopilot Active Pool: 6 Playlists] Launching {pl_name} to maintain 6 active pool...")
+                    pl_id = c_pl.get("id")
+                    if not pl_id or f"pl:{pl_id}" in existing_sources:
+                        continue
+                    logger.info(f"🎧 [Autopilot Playlist Pool] Launching {pl_name} ({pl_id})")
                     try:
-                        res = self.launch_playlist_ingestion(c_pl["id"])
-                        source_label = f"pl:{pl_name[:15]}"
+                        res = self.launch_playlist_ingestion(pl_id)
+                        source_label = f"pl:{pl_id}"
                         existing_sources.add(source_label)
                         if res.get("queued", 0) > 0:
                             launched_count += 1

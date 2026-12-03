@@ -167,6 +167,116 @@ class SpotifyExtractorService:
 
         raise ValueError(f"Could not recognize a valid Spotify URL or ID: {link}")
 
+    def _normalize_track(self, trk, artist_name, album_fallback=None):
+        """Map a Spotify track object into the shared ingest shape."""
+        if not trk or not trk.get("id"):
+            return None
+        t_name = (trk.get("name") or "").strip()
+        if not t_name:
+            return None
+        duration_ms = trk.get("duration_ms", 0) or 0
+        sec = round(duration_ms / 1000)
+        # Skip audiobook chapters / long mixes before they hit the worker queue.
+        if sec > 720:
+            return None
+        alb = album_fallback or trk.get("album") or {}
+        cover_img = None
+        if alb.get("images"):
+            cover_img = alb["images"][0].get("url")
+        elif alb.get("cover_url"):
+            cover_img = alb.get("cover_url")
+        return {
+            "id": trk.get("id"),
+            "title": t_name,
+            "duration_ms": duration_ms,
+            "duration_seconds": sec,
+            "duration_formatted": f"{sec // 60}:{sec % 60:02d}",
+            "track_number": trk.get("track_number"),
+            "disc_number": trk.get("disc_number"),
+            "explicit": trk.get("explicit", False),
+            "popularity": trk.get("popularity"),
+            "spotify_url": (trk.get("external_urls") or {}).get("spotify"),
+            "preview_url": trk.get("preview_url"),
+            "artists": [a.get("name") for a in trk.get("artists", [])],
+            "artist_string": (
+                ", ".join(a.get("name") for a in trk.get("artists", []))
+                if trk.get("artists") else artist_name
+            ),
+            "album": {
+                "id": alb.get("id"),
+                "name": alb.get("name"),
+                "type": alb.get("album_type") or alb.get("type"),
+                "release_date": alb.get("release_date"),
+                "cover_url": cover_img,
+            },
+        }
+
+    def fetch_artist_top_tracks(self, artist_id, market="IR", max_limit=30):
+        """
+        High-signal artist ingest: Spotify /artists/{id}/top-tracks.
+        Used by autopilot so we stop flooding the queue with full discographies.
+        """
+        artist_data = self.api_get(f"{API_BASE}/artists/{artist_id}")
+        artist_name = artist_data.get("name", "Unknown Artist")
+        artist_images = artist_data.get("images", [])
+        artist_image = artist_images[0]["url"] if artist_images else None
+
+        res = None
+        last_err = None
+        for mkt in (market, "US", "DE"):
+            try:
+                res = self.api_get(
+                    f"{API_BASE}/artists/{artist_id}/top-tracks",
+                    params={"market": mkt},
+                )
+                if res and res.get("tracks"):
+                    break
+            except Exception as err:
+                last_err = err
+                res = None
+        if not res or not res.get("tracks"):
+            if last_err:
+                raise last_err
+            return {
+                "artist_id": artist_id,
+                "artist_name": artist_name,
+                "artist_image": artist_image,
+                "artist_url": (artist_data.get("external_urls") or {}).get("spotify"),
+                "genres": artist_data.get("genres", []),
+                "followers": (artist_data.get("followers") or {}).get("total", 0),
+                "total_albums": 0,
+                "total_tracks": 0,
+                "tracks": [],
+                "source": "top-tracks",
+            }
+
+        all_tracks = []
+        seen_titles = set()
+        for trk in res.get("tracks", []):
+            mapped = self._normalize_track(trk, artist_name)
+            if not mapped:
+                continue
+            norm = mapped["title"].lower()
+            if norm in seen_titles:
+                continue
+            seen_titles.add(norm)
+            all_tracks.append(mapped)
+            if max_limit and len(all_tracks) >= max_limit:
+                break
+
+        return {
+            "artist_id": artist_id,
+            "artist_name": artist_name,
+            "artist_image": artist_image,
+            "artist_url": (artist_data.get("external_urls") or {}).get("spotify"),
+            "genres": artist_data.get("genres", []),
+            "followers": (artist_data.get("followers") or {}).get("total", 0),
+            "total_albums": 0,
+            "total_tracks": len(all_tracks),
+            "tracks": all_tracks,
+            "source": "top-tracks",
+        }
+
     def fetch_artist_discography(self, artist_id, deduplicate_by_name=True, max_limit=250):
         """
         واکشی کامل دیسکوگرافی آرتیست شامل تمام آلبوم‌ها و سینگل‌ها
@@ -207,54 +317,31 @@ class SpotifyExtractorService:
             for alb in bulk.get("albums", []):
                 if not alb:
                     continue
-                alb_id = alb.get("id")
-                alb_name = alb.get("name")
-                alb_type = alb.get("album_type")
-                release_date = alb.get("release_date")
-                cover_img = alb.get("images", [{}])[0].get("url") if alb.get("images") else None
+                alb_meta = {
+                    "id": alb.get("id"),
+                    "name": alb.get("name"),
+                    "album_type": alb.get("album_type"),
+                    "release_date": alb.get("release_date"),
+                    "images": alb.get("images") or [],
+                }
 
                 for trk in alb.get("tracks", {}).get("items", []):
-                    t_id = trk.get("id")
-                    t_name = trk.get("name", "").strip()
-                    if not t_id or not t_name:
+                    mapped = self._normalize_track(trk, artist_name, album_fallback=alb_meta)
+                    if not mapped:
                         continue
 
                     # فیلتر تکراری بر اساس نام یا ID
                     if deduplicate_by_name:
-                        norm = t_name.lower()
+                        norm = mapped["title"].lower()
                         if norm in seen_titles:
                             continue
                         seen_titles.add(norm)
                     else:
-                        if t_id in seen_ids:
+                        if mapped["id"] in seen_ids:
                             continue
-                        seen_ids.add(t_id)
+                        seen_ids.add(mapped["id"])
 
-                    duration_ms = trk.get("duration_ms", 0)
-                    sec = round(duration_ms / 1000)
-                    duration_str = f"{sec // 60}:{sec % 60:02d}"
-
-                    all_tracks.append({
-                        "id": t_id,
-                        "title": t_name,
-                        "duration_ms": duration_ms,
-                        "duration_seconds": sec,
-                        "duration_formatted": duration_str,
-                        "track_number": trk.get("track_number"),
-                        "disc_number": trk.get("disc_number"),
-                        "explicit": trk.get("explicit", False),
-                        "spotify_url": (trk.get("external_urls") or {}).get("spotify"),
-                        "preview_url": trk.get("preview_url"),
-                        "artists": [a.get("name") for a in trk.get("artists", [])],
-                        "artist_string": ", ".join(a.get("name") for a in trk.get("artists", [])) if trk.get("artists") else artist_name,
-                        "album": {
-                            "id": alb_id,
-                            "name": alb_name,
-                            "type": alb_type,
-                            "release_date": release_date,
-                            "cover_url": cover_img
-                        }
-                    })
+                    all_tracks.append(mapped)
 
                     if max_limit and len(all_tracks) >= max_limit:
                         break
@@ -270,7 +357,8 @@ class SpotifyExtractorService:
             "followers": (artist_data.get("followers") or {}).get("total", 0),
             "total_albums": len(albums),
             "total_tracks": len(all_tracks),
-            "tracks": all_tracks
+            "tracks": all_tracks,
+            "source": "discography",
         }
 
     def fetch_playlist_tracks(self, playlist_id, max_limit=None):

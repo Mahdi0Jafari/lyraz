@@ -1280,8 +1280,9 @@ def launch_radar_item_api():
     from core.services.catalog_autopilot import catalog_autopilot
     try:
         if item_type == 'artist':
-            res = catalog_autopilot.launch_artist_campaign(spotify_id)
-            return jsonify({'status': 'success', 'result': res, 'message': f'Campaign launched for {res["artist_name"]} with {res["total_tracks"]} tracks!'})
+            # Radar launches stay demand-first (top-tracks). Full discography remains available via Artist Hub.
+            res = catalog_autopilot.launch_artist_campaign(spotify_id, mode="top", max_limit=30)
+            return jsonify({'status': 'success', 'result': res, 'message': f'Campaign launched for {res["artist_name"]} with {res["total_tracks"]} top tracks!'})
         elif item_type == 'playlist':
             res = catalog_autopilot.launch_playlist_ingestion(spotify_id)
             return jsonify({'status': 'success', 'result': res, 'message': f'Playlist {res["title"]} queued: {res["queued"]} tracks added ({res["skipped"]} skipped)!'})
