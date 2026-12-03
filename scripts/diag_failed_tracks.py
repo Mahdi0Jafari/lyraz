@@ -50,51 +50,88 @@ def main():
     ).fetchone()["n"]
     print("FAILED_TOTAL", failed, "WITH_SPOTIFY", with_sp)
 
+    all_msgs = conn.execute(
+        "SELECT error_msg FROM campaign_tracks WHERE status = 'failed'"
+    ).fetchall()
+    counts = collections.Counter(bucket(r["error_msg"]) for r in all_msgs)
+    print("--- ERROR_BUCKETS (all failed) ---")
+    for key, value in counts.most_common(40):
+        print(f"{value:5d}  {key}")
+
+    mark_counts = collections.Counter()
+    for (msg,) in all_msgs:
+        msg = msg or ""
+        for mark in (
+            "[leech_miss]",
+            "[leech_gave_up]",
+            "[leech_silent:",
+            "[leech_at:",
+            "[leech_tries:",
+            "[max_retries]",
+        ):
+            if mark.rstrip(":") in msg or msg.find(mark) >= 0:
+                mark_counts[mark.rstrip(":")] += 1
+    print("--- LEECH/MAX MARKS ---")
+    for key, value in mark_counts.most_common():
+        print(f"{value:5d}  {key}")
+
+    print("--- RECENT NON-MAX_RETRY SAMPLES ---")
     rows = conn.execute(
         """
         SELECT title, artist, error_msg, youtube_id, spotify_url
         FROM campaign_tracks
         WHERE status = 'failed'
+          AND instr(IFNULL(error_msg, ''), '[max_retries]') = 0
         ORDER BY id DESC
-        LIMIT 100
+        LIMIT 40
         """
     ).fetchall()
-
-    counts = collections.Counter(bucket(r["error_msg"]) for r in rows)
-    print("--- ERROR_BUCKETS (last 100 failed) ---")
-    for key, value in counts.most_common():
-        print(f"{value:4d}  {key}")
-
-    print("--- SAMPLE_ROWS ---")
-    for row in rows[:30]:
-        msg = (row["error_msg"] or "")[:160].replace("\n", " ")
+    if not rows:
+        print("(none)")
+    for row in rows:
+        msg = (row["error_msg"] or "")[:180].replace("\n", " ")
         print(
             f"{(row['title'] or '')[:40]} | {(row['artist'] or '')[:25]} | "
             f"yt={bool(row['youtube_id'])} sp={bool(row['spotify_url'])} | {msg}"
         )
 
-    print("--- WORKER_LOG_TAIL ---")
-    print(
-        "worker.log exists",
-        WORKER_LOG.exists(),
-        "size",
-        WORKER_LOG.stat().st_size if WORKER_LOG.exists() else 0,
+    print("--- RESCUE-ELIGIBLE (failed, has spotify, no miss/gave_up, cool or never leeched) ---")
+    eligible = conn.execute(
+        """
+        SELECT COUNT(*) n FROM campaign_tracks
+        WHERE status = 'failed'
+          AND spotify_url IS NOT NULL
+          AND instr(IFNULL(error_msg, ''), '[leech_miss]') = 0
+          AND instr(IFNULL(error_msg, ''), '[leech_gave_up]') = 0
+        """
+    ).fetchone()["n"]
+    print("eligible_rough", eligible)
+
+    print("--- LOG FILES ---")
+    log_dir = Path("/app/logs")
+    if log_dir.exists():
+        for path in sorted(log_dir.glob("*")):
+            print(path.name, path.stat().st_size)
+    keys = (
+        "RescueEngine",
+        "LeechEngine",
+        "stayed silent",
+        "rate-limited",
+        "Successfully cloud-leeched",
+        "Rescued",
+        "Worker Task Failed",
+        "ERROR: [youtube]",
     )
-    if WORKER_LOG.exists():
-        lines = WORKER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
-        keys = (
-            "RescueEngine",
-            "LeechEngine",
-            "Failed",
-            "rate-limited",
-            "stayed silent",
-            "Worker Task Failed",
-            "ERROR: [youtube]",
-            "Successfully cloud-leeched",
-            "Rescued",
-        )
+    for name in ("worker.log", "bot.log", "web.log"):
+        path = log_dir / name
+        print(f"--- {name} hits ---")
+        if not path.exists():
+            print("(missing)")
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         hits = [line for line in lines if any(key in line for key in keys)]
-        for line in hits[-60:]:
+        print("hit_count", len(hits), "of", len(lines))
+        for line in hits[-40:]:
             print(line)
 
 
