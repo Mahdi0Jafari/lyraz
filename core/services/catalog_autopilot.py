@@ -404,7 +404,7 @@ class CatalogAutopilotService:
                 "search_query": f"{t.get('artist_string')} {t.get('title')}"
             })
         # Demand-first playlist drip: enough hits without flooding the worker like discography.
-        playlist_batch = 50
+        playlist_batch = 60
         batch_tracks = formatted_tracks[:playlist_batch]
         source_label = f"pl:{playlist_id}"
         res = crawler_service.ingest_tracks_one_by_one(
@@ -682,7 +682,7 @@ class CatalogAutopilotService:
         ۱. خودترمیمی قطعات ناموفق تا حداکثر ۲ بار تلاش
         ۲. همگام‌سازی وضعیت کمپین‌های تکمیل‌شده و خروج قطعی آن‌ها از صف
         ۳. تزریق و استخراج پیوسته دیسکوگرافی کمپین‌های فعال
-        ۴. حفظ ظرفیت پایدار ۱۰ خواننده سوپراستار و ۶ پلی‌لیست ترند در صف
+        ۴. حفظ ظرفیت پایدار آرتیست‌های top-tracks + پلی‌لیست‌های ترند + چارت سبک
         """
         with sqlite3.connect(Config.DATABASE_URI) as conn:
             conn.row_factory = sqlite3.Row
@@ -818,7 +818,7 @@ class CatalogAutopilotService:
                     try:
                         async def _safe_rescue():
                             try:
-                                await telegram_leech_service.rescue_failed_batch(batch_size=3)
+                                await telegram_leech_service.rescue_failed_batch(batch_size=5)
                             finally:
                                 await telegram_leech_service.release_client()
 
@@ -866,7 +866,7 @@ class CatalogAutopilotService:
                 FROM artist_campaigns ac
                 WHERE ac.status = 'processing'
                   AND EXISTS (SELECT 1 FROM campaign_tracks WHERE campaign_id = ac.id AND youtube_id IS NULL AND status = 'queued')
-                LIMIT 2
+                LIMIT 3
             """).fetchall()
 
             for u_camp in unresolved_camps:
@@ -875,7 +875,7 @@ class CatalogAutopilotService:
                     SELECT title, artist, cover_url, duration_seconds, spotify_url
                     FROM campaign_tracks
                     WHERE campaign_id = ? AND youtube_id IS NULL AND status = 'queued'
-                    LIMIT 40
+                    LIMIT 50
                 """, (cid,)).fetchall()
                 if unresolved_tracks:
                     from core.tasks import ingest_artist_campaign_task
@@ -942,7 +942,7 @@ class CatalogAutopilotService:
                         f"({followers:,} followers) mode=top"
                     )
                     try:
-                        self.launch_artist_campaign(c_art["id"], mode="top", max_limit=30)
+                        self.launch_artist_campaign(c_art["id"], mode="top", max_limit=40)
                         existing_sp_ids.add(c_art["id"])
                         existing_names.add((c_art.get("name") or "").lower().strip())
                     except Exception as e:
@@ -966,7 +966,7 @@ class CatalogAutopilotService:
                 WHERE source LIKE 'pl:%' AND status IN ('queued', 'downloading')
             """).fetchone()[0]
 
-            TARGET_ACTIVE_PLAYLISTS = 10
+            TARGET_ACTIVE_PLAYLISTS = 12
             needed_playlists = max(0, TARGET_ACTIVE_PLAYLISTS - active_pl_count)
 
             if needed_playlists > 0:
@@ -996,5 +996,37 @@ class CatalogAutopilotService:
                             launched_count += 1
                     except Exception as e:
                         logger.error(f"Error launching dynamic playlist {pl_name}: {e}")
+
+            # ==========================================
+            # 🎯 POOL 3: چارت / ترند سبک (هر ۶ ساعت یک‌بار)
+            # ==========================================
+            recent_chart = conn.execute("""
+                SELECT id FROM ingestion_logs
+                WHERE source LIKE 'auto_chart_%'
+                  AND created_at > datetime('now', '-6 hours')
+                LIMIT 1
+            """).fetchone()
+            if not recent_chart:
+                try:
+                    from core.services.crawler import crawler_service
+                    chart_tracks = crawler_service.get_persian_trending(limit=40)
+                    source_name = "persian_trending"
+                    if not chart_tracks:
+                        chart_res = crawler_service.get_spotify_chart("global_top_50")
+                        chart_tracks = chart_res.get("tracks", [])
+                        source_name = "global_top_50"
+                    if chart_tracks:
+                        logger.info(f"📈 [Autopilot Chart Drip] Injecting {source_name}...")
+                        res = crawler_service.ingest_tracks_one_by_one(
+                            chart_tracks,
+                            source_label=f"auto_chart_{source_name}",
+                            max_limit=25,
+                        )
+                        logger.info(
+                            f"📈 [Autopilot Chart Drip] queued={res.get('queued', 0)} "
+                            f"skipped={res.get('skipped', 0)}"
+                        )
+                except Exception as chart_err:
+                    logger.warning(f"[Autopilot Chart Drip] failed: {chart_err}")
 
 catalog_autopilot = CatalogAutopilotService()

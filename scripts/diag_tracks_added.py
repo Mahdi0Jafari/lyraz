@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Count vault tracks added recently in production."""
+"""Count vault tracks added recently + queue/settings health in production."""
 
 import os
 import sqlite3
 from pathlib import Path
 
 DB = Path("/app/instance") / os.getenv("DB_NAME", "database.db")
+QUEUE = Path("/app/instance") / "queue.db"
 
 
 def main():
@@ -74,6 +75,64 @@ def main():
         ).fetchone()["n"],
     )
 
+    print("--- QUEUE ---")
+    for status in ("queued", "downloading", "completed", "failed", "skipped"):
+        n = conn.execute(
+            "SELECT COUNT(*) n FROM ingestion_logs WHERE status = ?",
+            (status,),
+        ).fetchone()["n"]
+        print(f"INGEST_{status.upper()}", n)
+    print(
+        "INGEST_QUEUED_NOW",
+        conn.execute(
+            "SELECT COUNT(*) n FROM ingestion_logs WHERE status IN ('queued','downloading')"
+        ).fetchone()["n"],
+    )
+    print(
+        "ACTIVE_PLAYLIST_SOURCES",
+        conn.execute(
+            """
+            SELECT COUNT(DISTINCT source) n FROM ingestion_logs
+            WHERE source LIKE 'pl:%' AND status IN ('queued','downloading')
+            """
+        ).fetchone()["n"],
+    )
+    print(
+        "ACTIVE_ARTIST_CAMPAIGNS",
+        conn.execute(
+            """
+            SELECT COUNT(DISTINCT ac.id) n
+            FROM artist_campaigns ac
+            JOIN campaign_tracks ct ON ct.campaign_id = ac.id
+            WHERE ac.status = 'processing' AND ct.status IN ('queued','downloading')
+            """
+        ).fetchone()["n"],
+    )
+
+    print("--- SETTINGS ---")
+    settings = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+    if settings:
+        keys = settings.keys()
+        for key in (
+            "autopilot_enabled",
+            "crawler_enabled",
+            "crawler_source",
+            "crawler_max_tracks",
+            "crawler_schedule_hour",
+            "autopilot_target_goal",
+            "userbot_enabled",
+        ):
+            if key in keys:
+                print(key, settings[key])
+
+    if QUEUE.exists():
+        q = sqlite3.connect(str(QUEUE))
+        try:
+            print("HUEY_TASKS", q.execute("SELECT COUNT(*) n FROM task").fetchone()[0])
+        except Exception as err:
+            print("HUEY_TASKS_ERR", err)
+        q.close()
+
     print("RECENT_TRACKS")
     select_ts = f", {ts}" if ts else ""
     rows = conn.execute(
@@ -81,10 +140,21 @@ def main():
         SELECT id, title, performer, storage_message_id{select_ts}
         FROM tracks
         ORDER BY id DESC
-        LIMIT 15
+        LIMIT 12
         """
     ).fetchall()
     for row in rows:
+        print(dict(row))
+
+    print("RECENT_INGEST")
+    for row in conn.execute(
+        """
+        SELECT title, performer, source, status, created_at
+        FROM ingestion_logs
+        ORDER BY id DESC
+        LIMIT 12
+        """
+    ):
         print(dict(row))
 
 

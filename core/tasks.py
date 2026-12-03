@@ -1493,7 +1493,7 @@ def check_crawler_schedule():
             logger.info(f"🚀 [Auto-Prewarmer] Triggering Scheduled Crawler for {sched_hour_str} (Local Time: {now_local.strftime('%H:%M')})...")
             from core.services.crawler import crawler_service
             source = settings['crawler_source'] or 'global_top_50'
-            max_tracks = settings['crawler_max_tracks'] or 15
+            max_tracks = settings['crawler_max_tracks'] or 30
             
             if source == 'persian_trending':
                 tracks = crawler_service.get_persian_trending(limit=max_tracks * 2)

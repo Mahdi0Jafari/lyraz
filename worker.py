@@ -94,13 +94,13 @@ if __name__ == "__main__":
     logger.info("="*40 + "\n")
 
     try:
-        # تنظیمات مصرف‌کننده بهینه با دیده‌بان حافظه و ۲ ورکر همزمان
+        # ۳ worker thread: faster vault fill while staying under the Coolify memory cap.
         consumer = MemoryAwareConsumer(
             huey,
-            workers=2,             # ۲ پردازشگر همزمان جهت جلوگیری از داغ شدن CPU و جهش ناگهانی رم
-            worker_type='thread',  # استفاده از Thread
+            workers=3,
+            worker_type='thread',
             check_worker_health=True,
-            max_memory_mb=350
+            max_memory_mb=480
         )
         consumer.run()
         

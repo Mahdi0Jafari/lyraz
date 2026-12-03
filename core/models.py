@@ -193,7 +193,7 @@ def init_db():
                 is_auto_broadcast_enabled BOOLEAN DEFAULT 0,
                 crawler_enabled BOOLEAN DEFAULT 0,
                 crawler_schedule_hour TEXT DEFAULT '04:00',
-                crawler_max_tracks INTEGER DEFAULT 15,
+                crawler_max_tracks INTEGER DEFAULT 30,
                 crawler_source TEXT DEFAULT 'global_top_50',
                 autopilot_enabled BOOLEAN DEFAULT 0,
                 autopilot_target_goal INTEGER DEFAULT 25000

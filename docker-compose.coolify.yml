@@ -53,7 +53,8 @@ services:
   worker:
     build: .
     restart: always
-    command: nice -n 19 python worker.py
+    # Was nice -n 19 (lowest CPU priority), which capped vault fill speed for no good reason.
+    command: python worker.py
     environment: *lyraz-env
     volumes: *lyraz-volumes
     depends_on:
@@ -61,8 +62,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.8'
-          memory: 600M
+          cpus: '1.0'
+          memory: 700M
 
   # YouTube PO token provider; reached internally as http://pot:4416 (no host port).
   pot:
