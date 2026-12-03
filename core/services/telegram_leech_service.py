@@ -503,6 +503,18 @@ class TelegramLeechService:
         cls._bot_rate_limit_until[bot_handle] = time.time() + cls.RATE_LIMIT_COOLDOWN_SECONDS
 
     @classmethod
+    def _spotify_bots_available(cls):
+        """True when at least one Spotify-pool bot is outside its rate-limit cooldown."""
+        return any(not cls._bot_is_cooled(handle) for handle, _ in cls.BOT_POOL)
+
+    @classmethod
+    def _outcomes_are_throttled(cls, outcomes):
+        """No live miss — every result was cooldown skip and/or an explicit rate-limit."""
+        if not outcomes:
+            return False
+        return all(item in ("cooled", "rate_limited") for item in outcomes)
+
+    @classmethod
     async def leech_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None):
         """
         Cloud-fetch a track from a Spotify or YouTube link via the Telegram bot pool,
@@ -625,11 +637,7 @@ class TelegramLeechService:
                     logger.warning(f"[LeechEngine] {bot_handle} returned {outcome}.")
 
                 if not audio_msg or not (audio_msg.document or audio_msg.audio):
-                    if outcomes and all(item == "cooled" for item in outcomes):
-                        return False, "Telegram bots rate-limited; try again later."
-                    if outcomes and any(item == "rate_limited" for item in outcomes) and not any(
-                        item in ("silence", "rejected") for item in outcomes
-                    ):
+                    if cls._outcomes_are_throttled(outcomes):
                         return False, "Telegram bots rate-limited; try again later."
                     if outcomes and all(item == "rejected" for item in outcomes):
                         return False, "No audio file received from Telegram bots."
@@ -935,6 +943,12 @@ class TelegramLeechService:
             logger.info("[RescueEngine] User download is actively running. Deferring background cloud rescue.")
             return True, {"rescued": 0, "failed": 0, "message": "User download active"}
 
+        # ~4k max_retries rows still have Spotify links. If the whole bot pool is hot,
+        # skip the tick instead of stamping false silence / burning the backlog.
+        if not cls._spotify_bots_available():
+            logger.info("[RescueEngine] All Spotify bots are in cooldown; deferring cloud rescue.")
+            return True, {"rescued": 0, "failed": 0, "message": "bot pool cooling"}
+
         with sqlite3.connect(Config.DATABASE_URI) as conn:
             conn.row_factory = sqlite3.Row
             failed_tracks = conn.execute("""
@@ -960,6 +974,10 @@ class TelegramLeechService:
         failed_count = 0
 
         for trk in failed_tracks:
+            if not cls._spotify_bots_available():
+                logger.info("[RescueEngine] Bot pool hit cooldown mid-batch; stopping this rescue tick.")
+                break
+
             sp_url = trk['spotify_url']
             ok, res, reason = await cls.ingest_and_register_track(
                 sp_url, 
@@ -973,6 +991,9 @@ class TelegramLeechService:
             else:
                 failed_count += 1
                 logger.warning(f"[RescueEngine] Failed to rescue {trk['title']}: {res}")
+                if isinstance(res, str) and "rate-limited" in res.lower():
+                    logger.info("[RescueEngine] Rate-limited response; deferring the rest of this tick.")
+                    break
 
             # تاخیر امن فقط زمانی که واکشی واقعی از شبکه انجام شده باشد
             if reason != "cached":
