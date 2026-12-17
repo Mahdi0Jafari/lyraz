@@ -12,6 +12,7 @@ Usage:
   python3 scripts/purge_broken_tracks.py --list             # dry-run, list only
   python3 scripts/purge_broken_tracks.py --purge            # purge since default date
   python3 scripts/purge_broken_tracks.py --purge --since '2026-09-09 07:00:00'
+  python3 scripts/purge_broken_tracks.py --purge --id 61692 # purge one track (database id)
   python3 scripts/purge_broken_tracks.py --purge --all      # purge ALL tracks (careful!)
 """
 
@@ -66,6 +67,19 @@ def find_all_tracks():
         return [dict(r) for r in rows]
 
 
+def find_track(track_id):
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT id, title, performer, youtube_id, file_id, file_unique_id,
+                   storage_message_id, created_at
+            FROM tracks WHERE id = ?
+            """,
+            (track_id,)
+        ).fetchone()
+        return [dict(row)] if row else []
+
+
 async def delete_telegram_message(bot, storage_message_id, track_title):
     if not storage_message_id:
         logger.warning(f"  No storage_message_id for '{track_title}', skipping Telegram deletion")
@@ -99,6 +113,7 @@ def delete_from_database(track_ids, file_unique_ids):
             ).rowcount
             logger.info(f"  Removed {deleted_lyrics} lyrics_cache entries")
 
+        conn.execute(f"DELETE FROM user_downloads WHERE track_id IN ({placeholders})", track_ids)
         try:
             deleted_pl = conn.execute(
                 f"DELETE FROM playlist_items WHERE track_id IN ({placeholders})",
@@ -198,6 +213,8 @@ def main():
                         help=f"Delete tracks created since this datetime (default: {DEFAULT_BROKEN_SINCE})")
     parser.add_argument("--all", action="store_true", help="Target ALL tracks (dangerous!)")
 
+    parser.add_argument("--id", type=int, help="Target one track by its database id")
+
     args = parser.parse_args()
 
     if not args.list and not args.purge:
@@ -211,7 +228,10 @@ def main():
     if not Config.STORAGE_CHANNEL_ID:
         logger.warning("STORAGE_CHANNEL_ID not set - Telegram deletion will be skipped")
 
-    if args.all:
+    if args.id is not None:
+        tracks = find_track(args.id)
+        mode = f"track #{args.id}"
+    elif args.all:
         tracks = find_all_tracks()
         mode = "ALL tracks"
     else:
@@ -223,7 +243,7 @@ def main():
     if args.list:
         asyncio.run(run_purge(tracks, dry_run=True))
     elif args.purge:
-        if args.all:
+        if args.all and args.id is None:
             c = input(f"\nWARNING: purge ALL {len(tracks)} tracks? Type 'YES I KNOW': ").strip()
             if c != "YES I KNOW":
                 print("Aborted.")

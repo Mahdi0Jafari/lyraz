@@ -608,7 +608,9 @@ class TelegramLeechService:
                             if text and not _PROGRESS_RE.search(text.strip()):
                                 # A text reply that is not a progress ack is the bot's answer.
                                 return "rejected"
-                    return "rejected" if refused else "silence"
+                    # A refused file was usually another request's answer (parallel downloads share
+                    # the chat), so it must not mark this song as permanently unavailable.
+                    return "silence"
 
                 # Keep failover controlled: avoid blasting all bots, but allow an extra
                 # fallback attempt when early bots are inconclusive.

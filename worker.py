@@ -2,6 +2,7 @@
 import sys
 import os
 import gc
+import ctypes
 
 # افزودن مسیر جاری به PATH پایتون (برای اطمینان از پیدا شدن پوشه core)
 sys.path.append(os.getcwd())
@@ -29,10 +30,20 @@ def get_current_rss_mb():
     except Exception:
         return 0.0
 
+# glibc keeps freed memory per thread, so RSS only climbs until the watchdog restarts us.
+# Fewer arenas plus a trim after each task hand it back. Absent outside Linux/glibc.
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+    _libc.mallopt(-8, 2)  # M_ARENA_MAX
+except (OSError, AttributeError):
+    _libc = None
+
 @huey.signal(signals.SIGNAL_COMPLETE, signals.SIGNAL_ERROR)
 def on_task_finish(signal, task, exc=None):
     """جمع‌آوری بلادرنگ زباله‌های حافظه پس از اجرای هر تسک برای جلوگیری از فرگمنتیشن حافظه"""
     gc.collect()
+    if _libc:
+        _libc.malloc_trim(0)
 
 class MemoryAwareConsumer(Consumer):
     """مصرف‌کننده هوشمند با دیده‌بان حافظه برای بازیافت خودکار در صورت عبور از سقف مجاز"""
