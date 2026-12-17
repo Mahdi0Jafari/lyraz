@@ -315,6 +315,23 @@ def get_active_sessions(user_id):
         logger.error(f"Get Active Sessions Error: {e}")
         return []
 
+def remove_hub(token, admin_id):
+    """
+    حذف هاب از لیست صاحبش. ردیف پاک نمی‌شود تا با اسکن دوباره‌ی QR همان پلیر، هاب برگردد.
+    فقط صاحب هاب می‌تواند حذفش کند.
+    """
+    conn = get_db_connection()
+    if not conn or not admin_id: return False
+    try:
+        with conn:
+            cur = conn.execute(
+                "UPDATE sessions SET status = 'removed' WHERE token = ? AND admin_id = ?", (token, admin_id)
+            )
+        return cur.rowcount > 0
+    except sqlite3.Error as e:
+        logger.error(f"Remove Hub Error: {e}")
+        return False
+
 def set_device_name(token, name):
     """تغییر نام یک هاب/دیوایس"""
     conn = get_db_connection()

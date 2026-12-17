@@ -3,7 +3,9 @@
 from telegram import InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
 from core.config import Config
 from .buttons import button, menu_button, PRIMARY, SUCCESS, DANGER
-from .texts import t
+from .texts import t, hub_name
+
+HUBS_PER_PAGE = 6
 
 def get_main_menu_keyboard():
     """
@@ -53,70 +55,86 @@ def get_onboarding_keyboard(session_token=None, is_admin=True):
             if remote_url.startswith('https'):
                 buttons.append([
                     button("🎛 Remote Control", web_app=WebAppInfo(url=remote_url)),
-                    button("🎧 Live Player", url=live_url)
+                    button("🎧 Open Player", url=live_url)
                 ])
             else:
                 buttons.append([
                     button("🎛 Remote Control", url=remote_url),
-                    button("🎧 Live Player", url=live_url)
+                    button("🎧 Open Player", url=live_url)
                 ])
                 
             buttons.append([
-                button("⚙️ Settings", callback_data=f"manage_{session_token}")
+                button("⚙️ Hub Settings", callback_data=f"hub_{session_token}")
             ])
         else:
             # Guest Scenario: Only allowed to view the player, not control it remotely
             buttons.append([
-                button("🎧 Open Live Player", url=live_url)
+                button("🎧 Open Player", url=live_url)
             ])
         
     return InlineKeyboardMarkup(buttons)
 
-def get_smart_buttons(token, is_current, is_admin=True):
-    """
-    Device Management Buttons (Used in device listing command).
-    🔥 V4.2 Security: Exposes Management UI ONLY to actual Hub Owners.
-    """
+def get_hub_list_keyboard(sessions, current_token, page=0):
+    """All Hubs in one message, one button each. `sessions` entries may carry is_guest_entry."""
+    pages = max(1, (len(sessions) + HUBS_PER_PAGE - 1) // HUBS_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    buttons = []
+    for sess in sessions[page * HUBS_PER_PAGE:(page + 1) * HUBS_PER_PAGE]:
+        token = sess['token']
+        label = ("✅ " if token == current_token else "📺 ") + hub_name(sess, token)
+        if sess.get('is_guest_entry'):
+            label += " (guest)"
+        buttons.append([button(label, callback_data=f"hub_{token}")])
+    if pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(button("⬅️ Prev", callback_data=f"hubs_{page - 1}"))
+        nav_row.append(button(f"{page + 1} / {pages}", callback_data="noop"))
+        if page < pages - 1:
+            nav_row.append(button("Next ➡️", callback_data=f"hubs_{page + 1}"))
+        buttons.append(nav_row)
+    return InlineKeyboardMarkup(buttons)
+
+def get_hub_card_keyboard(token, is_current, is_admin=True):
+    """Actions of one Hub. Management buttons are shown ONLY to its owner."""
     base_url = Config.BASE_URL.rstrip('/') if Config.BASE_URL else "http://localhost:5000"
     remote_url = f"{base_url}/remote/{token}"
     live_url = f"{base_url}/live/{token}"
-    
+
     buttons = []
-
     if not is_current:
-        # The only thing to do with an inactive Hub is switch to it
-        label = "🎯 Activate" if is_admin else "🎯 Switch to this Hub"
-        buttons.append([button(label, SUCCESS, callback_data=f"select_{token}")])
+        buttons.append([button("🎯 Activate", SUCCESS, callback_data=f"select_{token}")])
 
     if is_admin:
-        # Remote Access (Producer) - Admins Only
         remote_args = {"web_app": WebAppInfo(url=remote_url)} if remote_url.startswith('https') else {"url": remote_url}
-        buttons.append([button("🎛 Open Remote UI", PRIMARY if is_current else None, **remote_args)])
-        buttons.append([button("🔗 Open / Share Live Player", url=live_url)])
+        buttons.append([button("🎛 Remote Control", PRIMARY if is_current else None, **remote_args)])
+        buttons.append([
+            button("🎧 Open Player", url=live_url),
+            button("✏️ Rename", callback_data=f"rename_{token}")
+        ])
     else:
-        buttons.append([button("🔗 Open / Share Live Player", PRIMARY if is_current else None, url=live_url)])
+        buttons.append([button("🎧 Open Player", PRIMARY if is_current else None, url=live_url)])
 
-    status_row = []
+    buttons.append([button("⬅️ All Hubs", callback_data="open_my_hubs")])
+
+    # Red buttons sit at the bottom, away from the everyday ones
+    danger_row = []
     if is_current:
-        status_row.append(button("✅ Active Hub" if is_admin else "✅ Active Hub (Guest)", callback_data="noop"))
+        danger_row.append(button("🚪 Leave", DANGER, callback_data=f"leave_{token}"))
     if is_admin:
-        status_row.append(button("✏️ Rename", callback_data=f"rename_{token}"))
-    if status_row:
-        buttons.append(status_row)
-
-    # Leaving sits alone at the bottom, away from the everyday buttons
-    if is_current:
-        buttons.append([button("🚪 Leave Hub", DANGER, callback_data=f"leave_{token}")])
-
+        danger_row.append(button("🗑 Remove", DANGER, callback_data=f"hubrm_{token}"))
+    if danger_row:
+        buttons.append(danger_row)
     return InlineKeyboardMarkup(buttons)
 
-def get_search_buttons():
-    """
-    Shown after a download/interaction to prompt further seamless searches.
-    """
-    return InlineKeyboardMarkup([[
-        button("🔎 Search Another Song", switch_inline_query_current_chat="")
-    ]])
+def get_remove_hub_keyboard(token):
+    return InlineKeyboardMarkup([
+        [button("↩️ No, keep it", callback_data=f"hub_{token}")],
+        [button("🗑 Yes, remove it", DANGER, callback_data=f"hubrmyes_{token}")]
+    ])
+
+def get_cancel_rename_keyboard(token):
+    return InlineKeyboardMarkup([[button("✖️ Cancel", callback_data=f"hub_{token}")]])
 
 def get_queue_keyboard(token, is_admin=True, total_items=0, has_active=True, is_playing=True):
     """
@@ -144,9 +162,9 @@ def get_queue_keyboard(token, is_admin=True, total_items=0, has_active=True, is_
     if is_public and is_admin:
         remote_url = f"{base_url}/remote/{token}"
         remote_args = {"web_app": WebAppInfo(url=remote_url)} if is_https else {"url": remote_url}
-        buttons.append([button("🎛 Open Full Remote", PRIMARY if controls_playback else None, **remote_args)])
+        buttons.append([button("🎛 Remote Control", PRIMARY if controls_playback else None, **remote_args)])
     elif is_public:
-        buttons.append([button("🎧 Open Live Player", url=f"{base_url}/live/{token}")])
+        buttons.append([button("🎧 Open Player", url=f"{base_url}/live/{token}")])
 
     danger_row = []
     if is_admin and (has_active or total_items > 0):
@@ -157,14 +175,14 @@ def get_queue_keyboard(token, is_admin=True, total_items=0, has_active=True, is_
 
     return InlineKeyboardMarkup(buttons)
 
-def get_clear_confirm_keyboard(user, token):
+def get_clear_confirm_keyboard(token):
     """Clearing can't be undone, so it takes a second tap. "No" just re-renders the queue."""
     return InlineKeyboardMarkup([
-        [button(t(user, "btn_clear_no"), callback_data=f"q_refresh_{token}")],
-        [button(t(user, "btn_clear_yes"), DANGER, callback_data=f"q_clearyes_{token}")]
+        [button("↩️ No, keep it", callback_data=f"q_refresh_{token}")],
+        [button("🗑 Yes, clear it", DANGER, callback_data=f"q_clearyes_{token}")]
     ])
 
-def build_search_keyboard(results, query, user, has_hub, page=0, page_size=4):
+def build_search_keyboard(results, query, has_hub, page=0, page_size=4):
     """
     Paginated search results keyboard with Next/Previous navigation and status indicators.
     """
@@ -200,7 +218,7 @@ def build_search_keyboard(results, query, user, has_hub, page=0, page_size=4):
     buttons.append([button("❌ Cancel", callback_data="cancel_search")])
 
     msg_text = t(
-        user, "search_results",
+        "search_results",
         query=html.escape(query), first=start_idx + 1, last=end_idx, total=total_results
-    ) + t(user, "pick_hub" if has_hub else "pick_file")
+    ) + t("pick_hub" if has_hub else "pick_file")
     return msg_text, InlineKeyboardMarkup(buttons)

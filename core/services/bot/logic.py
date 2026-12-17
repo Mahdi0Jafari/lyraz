@@ -1,28 +1,24 @@
 # core/services/bot/logic.py
 
+import html
 import json
 import logging
 import sqlite3
 import aiohttp
 import asyncio
 import time
-from telegram import InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.constants import ParseMode, ChatAction
-from telegram.error import TelegramError
+from telegram import InlineKeyboardMarkup
+from telegram.constants import ParseMode
 
 from core.config import Config
-from core.services.youtube import YouTubeService
 from .database import (
     bot_db_exec, get_user_id, get_user_current_session, 
-    get_session_info, get_settings, get_channel_template,
-    get_track_by_youtube_id
+    get_session_info, get_settings, get_channel_template
 )
-from .texts import t, site_button
+from .buttons import button
+from .texts import t, hub_html, site_button
 
 logger = logging.getLogger(__name__)
-
-# YouTube service for internal logic fallback
-yt_service = YouTubeService()
 
 # ==========================================
 # 🌉 CONTAINER BRIDGE (Async)
@@ -118,99 +114,6 @@ async def activate_session_and_notify(session_token, user_id, user_first_name, c
 # 🎵 TRACK PROCESSING LOGIC
 # ==========================================
 
-async def ensure_track_and_process(update, context, video_id, title, artist):
-    """
-    Archive-First Strategy:
-    1. Check if track exists in DB cache.
-    2. If Yes -> Process immediately without downloading.
-    3. If No -> Download, archive to Telegram, then process.
-    """
-    chat_id = update.effective_chat.id
-    
-    # 1. Cache Hit (DB call threaded)
-    cached = await asyncio.to_thread(get_track_by_youtube_id, video_id)
-    
-    if cached:
-        # ChatAction is light, but still an API call. We keep it for UX.
-        # await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
-        await update.message.reply_text(f"⚡️ *Loaded from Archive:* {title}", parse_mode=ParseMode.MARKDOWN)
-        
-        track_meta = {
-            'file_unique_id': cached['file_unique_id'], 
-            'file_id': cached['file_id'],
-            'title': cached['title'], 
-            'performer': cached['performer'],
-            'duration': cached['duration'], 
-            'file_size': cached['file_size'],
-            'thumb_id': cached['thumb_id'], 
-            'youtube_id': video_id,
-            'bitrate': cached['bitrate']
-        }
-        await process_track_and_queue(update, context, track_meta, is_upload=False, source='cache_hit')
-        return
-
-    # 2. Cache Miss (Fallback Download)
-    status = await update.message.reply_text(f"📥 Downloading *{title}*...", parse_mode=ParseMode.MARKDOWN)
-    # await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.RECORD_VOICE)
-    
-    # yt_service.download is already async
-    path = await yt_service.download(video_id)
-    
-    if path:
-        try:
-            # await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
-            
-            if Config.STORAGE_CHANNEL_ID:
-                with open(path, 'rb') as f:
-                    sent = await context.bot.send_audio(
-                        chat_id=Config.STORAGE_CHANNEL_ID,
-                        audio=f,
-                        title=title,
-                        performer=artist,
-                        caption=f"YT: {video_id}",
-                        write_timeout=300,
-                        read_timeout=300
-                    )
-                
-                track_meta = {
-                    'file_unique_id': sent.audio.file_unique_id,
-                    'file_id': sent.audio.file_id,
-                    'title': title,
-                    'performer': artist,
-                    'duration': sent.audio.duration,
-                    'file_size': sent.audio.file_size,
-                    'thumb_id': sent.audio.thumbnail.file_id if sent.audio.thumbnail else None,
-                    'youtube_id': video_id,
-                    'bitrate': Config.AUDIO_QUALITY 
-                }
-                
-                try: await status.delete()
-                except: pass
-                
-                await process_track_and_queue(update, context, track_meta)
-            else:
-                await status.edit_text("❌ Configuration Error: STORAGE_CHANNEL_ID is missing.")
-                
-        except TelegramError as e:
-            logger.error(f"Telegram Upload Error: {e.message}")
-            if "chat not found" in str(e).lower():
-                 await status.edit_text(
-                     f"❌ Error: Storage Channel not found.\nID Used: `{Config.STORAGE_CHANNEL_ID}`\n"
-                     "Make sure the bot is an Admin and the ID starts with -100.", 
-                     parse_mode=ParseMode.MARKDOWN
-                 )
-            else:
-                 await status.edit_text(f"❌ Telegram API Error: {e.message}")
-
-        except Exception as e:
-            logger.error(f"General Upload Error: {e}")
-            await status.edit_text("❌ Upload to cloud failed.")
-        finally:
-            await asyncio.to_thread(yt_service.cleanup, path)
-    else:
-        await status.edit_text("❌ Download from source failed.")
-
-
 async def process_track_and_queue(update, context, track_meta, is_upload=False, source='bot'):
     """
     Core Processing Hub:
@@ -291,24 +194,25 @@ async def process_track_and_queue(update, context, track_meta, is_upload=False, 
     # ==========================
     if not target_token:
         # User not connected to Hub -> just return file
-        hub_reply_markup = InlineKeyboardMarkup([[site_button(user)]])
+        song_html = f"🎧 <b>{html.escape(track_meta['title'])}</b>\n👤 {html.escape(track_meta['performer'])}"
+        hub_reply_markup = InlineKeyboardMarkup([[site_button()]])
 
         if track_meta.get('youtube_id'):
             # await context.bot.send_chat_action(chat_id=user.id, action=ChatAction.UPLOAD_VOICE)
             try:
-                caption = f"🎧 *{track_meta['title']}*\n👤 {track_meta['performer']}"
+                caption = song_html
                 if Config.BOT_USERNAME: caption += f"\n🆔 @{Config.BOT_USERNAME}"
                 await context.bot.send_audio(
                     chat_id=user.id, audio=track_meta['file_id'],
                     title=track_meta['title'], performer=track_meta['performer'],
-                    caption=caption, parse_mode=ParseMode.MARKDOWN,
+                    caption=caption, parse_mode=ParseMode.HTML,
                     reply_markup=hub_reply_markup
                 )
             except Exception: pass
             
         await context.bot.send_message(
             user.id, 
-            t(user, "track_saved"),
+            t("track_saved"),
             parse_mode=ParseMode.HTML,
             reply_markup=hub_reply_markup
         )
@@ -326,13 +230,15 @@ async def process_track_and_queue(update, context, track_meta, is_upload=False, 
         asyncio.create_task(notify_web_container(track_data))
         
         # Deliver File with Hub Context
-        d_name = session['device_name'] or f"Hub-{target_token[:4]}"
         base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
         hub_url = f"{base_url}/live/{target_token}"
-        caption = f"🎧 *{track_meta['title']}*\n👤 {track_meta['performer']}\n📡 Added to: [{d_name}]({hub_url})"
+        caption = (
+            f"🎧 <b>{html.escape(track_meta['title'])}</b>\n👤 {html.escape(track_meta['performer'])}\n"
+            f"📺 Added to <a href=\"{hub_url}\">{hub_html(session, target_token)}</a>"
+        )
         
         reply_markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("▶️ Open Player", url=hub_url)
+            button("▶️ Open Player", url=hub_url)
         ]])
 
         if track_meta.get('youtube_id'):
@@ -341,20 +247,20 @@ async def process_track_and_queue(update, context, track_meta, is_upload=False, 
                 await context.bot.send_audio(
                     chat_id=user.id, audio=track_meta['file_id'],
                     title=track_meta['title'], performer=track_meta['performer'],
-                    caption=caption, parse_mode=ParseMode.MARKDOWN,
+                    caption=caption, parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup
                 )
             except Exception as e:
                 logger.error(f"Failed to deliver audio: {e}")
         else:
             await context.bot.send_message(
-                chat_id=user.id, text=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup
+                chat_id=user.id, text=caption, parse_mode=ParseMode.HTML, reply_markup=reply_markup
             )
 
         # Trigger broadcast async
         asyncio.create_task(handle_broadcast(context, user, track_meta['file_id'], track_meta, session))
     else:
-        await context.bot.send_message(user.id, "⚠️ The selected Hub is currently offline or invalid.")
+        await context.bot.send_message(user.id, t("hub_gone"), parse_mode=ParseMode.HTML)
 
 
 async def handle_broadcast(context, user, file_id, meta, session):

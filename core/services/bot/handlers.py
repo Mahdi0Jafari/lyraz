@@ -8,9 +8,11 @@ import urllib.parse
 import logging
 import time
 import sqlite3
-from telegram import Update, ForceReply, InlineQueryResultArticle, InputTextMessageContent, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, ReplyKeyboardRemove
+from datetime import datetime
+from telegram import Update, InlineQueryResultArticle, InputTextMessageContent, InlineKeyboardMarkup, WebAppInfo, ReplyKeyboardRemove
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
-from telegram.constants import ParseMode, ChatAction
+from telegram.constants import ParseMode
 
 from core.config import Config
 from core.services.youtube import YouTubeService
@@ -19,24 +21,27 @@ from core.services.soundcloud import soundcloud_service
 from .database import (
     bot_db_exec, get_user_id, update_user_session, leave_user_session, get_session_info,
     get_user_current_session, get_user_session_token, get_db_connection,
-    set_device_name, get_active_sessions, get_track_by_youtube_id,
+    set_device_name, remove_hub, get_active_sessions, get_track_by_youtube_id,
     get_user_role, check_user_quota_status, register_referral, get_user_referral_stats
 )
 from .keyboards import (
-    get_main_menu_keyboard, get_smart_buttons, get_onboarding_keyboard,
+    get_main_menu_keyboard, get_onboarding_keyboard, get_hub_list_keyboard, get_hub_card_keyboard,
+    get_remove_hub_keyboard, get_cancel_rename_keyboard,
     get_queue_keyboard, build_search_keyboard, get_clear_confirm_keyboard
 )
 from .buttons import button, PRIMARY, SUCCESS
-from .texts import t, no_hub_prompt, site_button, search_button, my_hubs_button
+from .texts import t, hub_name, hub_html, no_hub_prompt, site_button, search_button, my_hubs_button
 from .logic import (
     process_track_and_queue, 
-    ensure_track_and_process, 
     activate_session_and_notify,
     notify_web_container
 )
 
 logger = logging.getLogger(__name__)
 yt_service = YouTubeService()
+
+HUB_NAME_LIMIT = 40
+RENAME_TIMEOUT = 300  # seconds; after that, text is a song search again
 
 # ==========================================
 # 🚀 CORE COMMANDS (V4 Live Hubs & Deep Links)
@@ -47,6 +52,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     args = context.args
     if not user: return
+    context.user_data.pop('renaming', None)
 
     # تجمیع عملیات دیتابیس اولیه برای جلوگیری از فریز شدن لوپ (I/O Optimization)
     def init_db_ops():
@@ -63,7 +69,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Scenario 1: Connect via QR Code (Hub Connection)
     # ---------------------------------------------------------
     if args and args[0].startswith('session_'):
-        token = args[0].split('_')[1]
+        token = args[0].removeprefix('session_')
         
         await asyncio.to_thread(update_user_session, user.id, token)
         is_new_admin = await activate_session_and_notify(token, user.id, user.first_name, context)
@@ -72,43 +78,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # Don't leave the user attached to a Hub that doesn't exist
             await asyncio.to_thread(update_user_session, user.id, current_token)
             await update.message.reply_text(
-                t(user, "bad_hub_link"),
+                t("bad_hub_link"),
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[site_button(user, PRIMARY)]])
+                reply_markup=InlineKeyboardMarkup([[site_button(PRIMARY)]])
             )
             return
 
         session = await asyncio.to_thread(get_session_info, token)
-        d_name = session['device_name'] or f"Hub-{token[:4]}"
-
-        base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "http://localhost:5000"
-        live_url = f"{base_url}/live/{token}"
-        remote_url = f"{base_url}/remote/{token}"
-
-        remote_btn = InlineKeyboardButton("🎛 Remote Control", web_app=WebAppInfo(url=remote_url)) if remote_url.startswith('https') else InlineKeyboardButton("🎛 Remote Control", url=remote_url)
-        buttons = [
-            [button("🔍 Search & Play Music", PRIMARY, switch_inline_query_current_chat="")],
-            [InlineKeyboardButton("▶️ Open Web Player", url=live_url), remote_btn],
-            [InlineKeyboardButton("✏️ Rename Hub", callback_data=f"rename_{token}")]
-        ]
-
-        hub_role = "👑 *Admin*" if is_new_admin else "👤 *Connected*"
+        text = t("hub_connected", hub=hub_html(session, token))
+        if session['admin_id'] != internal_uid:
+            text += t("hub_connected_guest")
+        elif not session['device_name']:
+            text += t("hub_connected_unnamed")
+        # One message: the bottom menu already has Search, Remote Control, Queue and My Hubs
         await update.message.reply_text(
-            f"🎉 *Hub Connected Successfully!*\n\n"
-            f"📡 Hub Name: *{d_name}*\n"
-            f"⚡ Access Level: {hub_role}\n\n"
-            f"💡 *How to Use:*\n"
-            f"1️⃣ Send any Spotify playlist or YouTube link here—it will download and play live on your Hub.\n"
-            f"2️⃣ Tap *Remote Control* below to adjust volume, pause/play, or view the playlist.\n"
-            f"3️⃣ Tap *Queue* in the menu below to view upcoming tracks.",
-            reply_markup=InlineKeyboardMarkup(buttons),
-            parse_mode=ParseMode.MARKDOWN
-        )
-
-        # Persistent main menu keyboard
-        await update.message.reply_text(
-            "👇 Hub controls are pinned below for instant access:",
-            reply_markup=get_main_menu_keyboard()
+            text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard()
         )
 
     # ---------------------------------------------------------
@@ -152,32 +136,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             if success:
                 try:
-                    ref_reward_msg = (
-                        f"🎉 *New Friend Joined Lyraz!*\n\n"
-                        f"Your friend *{user.first_name}* just joined using your personal invite link!\n\n"
-                        f"🎁 *Reward:* +25 Extra Daily Downloads added!\n"
-                        f"📊 Total Friends Invited: *{total_refs} / 3*"
-                    )
+                    ref_reward_msg = t("friend_joined", name=html.escape(user.first_name or "A friend"), count=total_refs)
                     if became_pro:
-                        ref_reward_msg += "\n\n👑 *PRO STATUS UNLOCKED!*\nYou have invited 3 friends! You now have permanent *Unlimited Downloads* at 320kbps!"
-                        
-                    await context.bot.send_message(chat_id=referrer_tg_id, text=ref_reward_msg, parse_mode=ParseMode.MARKDOWN)
+                        ref_reward_msg += t("friend_joined_pro")
+                    await context.bot.send_message(chat_id=referrer_tg_id, text=ref_reward_msg, parse_mode=ParseMode.HTML)
                 except Exception as e:
                     logger.warning(f"Could not notify referrer {referrer_tg_id}: {e}")
 
-                inviter_display = referrer_name or "a friend"
+                inviter_display = referrer_name or "A friend"
                 is_admin = bool(
                     current_token and session and session.get('admin_id') == internal_uid
                 )
-                welcome_msg = (
-                    f"👋 Hi *{user.first_name}* — invited by *{inviter_display}*.\n"
-                    f"🎁 *+5* extra daily downloads unlocked.\n\n"
-                    f"🔗 Send a *Spotify*, *YouTube*, or *SoundCloud* link and I’ll get the track.\n"
-                    f"🔍 Or type a song name to search."
+                welcome_msg = t(
+                    "welcome_invited",
+                    name=html.escape(user.first_name or "there"), inviter=html.escape(inviter_display)
                 )
                 await update.message.reply_text(
                     welcome_msg,
-                    parse_mode=ParseMode.MARKDOWN,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=get_onboarding_keyboard(current_token, is_admin=is_admin),
                     disable_web_page_preview=True,
                 )
@@ -188,23 +164,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ---------------------------------------------------------
     # Scenario 4: Normal Start (Welcome Message)
     # ---------------------------------------------------------
-    else:
+    # (also for invite links that don't count, e.g. from someone who already uses the bot)
+    if not args or not args[0].startswith(('session_', 'view_')):
         is_admin = False
         if current_token and session:
-            d_name = session['device_name'] or "Hub"
             is_admin = (session['admin_id'] == internal_uid)
-            welcome_msg = (
-                f"🟢 Connected to <b>{html.escape(d_name)}</b>.\n\n"
-                f"🔗 Send a <b>Spotify</b>, <b>YouTube</b>, or <b>SoundCloud</b> link "
-                f"to play it here."
-            )
+            welcome_msg = t("welcome_hub", hub=hub_html(session, current_token))
         else:
-            safe_name = html.escape(user.first_name or "there")
-            welcome_msg = (
-                f"👋 Hi <b>{safe_name}</b> — send a <b>Spotify</b>, <b>YouTube</b>, "
-                f"or <b>SoundCloud</b> link and I’ll get the track.\n\n"
-                f"🔍 Or type a song name to search."
-            )
+            current_token = None  # e.g. the Hub was deleted
+            welcome_msg = t("welcome", name=html.escape(user.first_name or "there"))
 
         # One short message + a couple of inline actions (no second "Quick Actions" blast).
         await update.message.reply_text(
@@ -252,21 +220,15 @@ async def check_quota_and_channel_membership(update: Update, context: ContextTyp
         channel_clean = channel_name.lstrip('@')
         channel_url = f"https://t.me/{channel_clean}"
 
-        quota_msg = (
-            f"🎧 *Daily High-Performance Quota Reached!* ({current_count}/{max_quota})\n\n"
-            f"To keep our audio servers lightning-fast and ensure fair bandwidth, "
-            f"free quotas refresh automatically every midnight.\n\n"
-            f"⚡️ *Want to continue downloading right now?*\n"
-            f"Join our official music channel to unlock extended access:"
-        )
+        quota_msg = t("quota", count=current_count, limit=max_quota)
 
         buttons = [
-            [button("🦊 Join Lyraz Music", PRIMARY, url=channel_url)],
-            [button("✅ Verify Membership", SUCCESS, callback_data="verify_channel_membership")]
+            [button("🦊 Join the channel", PRIMARY, url=channel_url)],
+            [button("✅ I've joined", SUCCESS, callback_data="verify_channel_membership")]
         ]
 
         if update.message:
-            await update.message.reply_text(quota_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=InlineKeyboardMarkup(buttons))
+            await update.message.reply_text(quota_msg, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
         return False
 
     return True
@@ -279,7 +241,8 @@ async def start_youtube_playlist_download(update: Update, context: ContextTypes.
     pl_data = await asyncio.to_thread(yt_service.get_playlist_info, playlist_url_or_id, max_tracks=50)
     
     if pl_data.get('status') == 'error':
-        await status_msg.edit_text(f"❌ {pl_data.get('message', 'Failed to fetch YouTube playlist.')}")
+        logger.warning(f"YouTube playlist failed: {pl_data.get('message')}")
+        await status_msg.edit_text(t("link_failed"))
         return
 
     tracks = pl_data.get('tracks', [])
@@ -287,15 +250,15 @@ async def start_youtube_playlist_download(update: Update, context: ContextTypes.
     cover_url = pl_data.get('cover')
 
     if not tracks:
-        await status_msg.edit_text("❌ No playable tracks found in this YouTube playlist.")
+        await status_msg.edit_text(t("playlist_empty"))
         return
 
     user = update.effective_user
     chat = update.effective_chat
 
     await status_msg.edit_text(
-        f"📥 Found *{len(tracks)}* tracks in *{playlist_name}*.\nInitializing download engine...",
-        parse_mode=ParseMode.MARKDOWN
+        t("getting_playlist", name=html.escape(playlist_name or "Playlist"), count=len(tracks)),
+        parse_mode=ParseMode.HTML
     )
 
     from core.tasks import download_playlist_batch
@@ -331,7 +294,7 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if is_pure_playlist and pl_match:
         playlist_id = pl_match.group(1)
-        status_msg = await update.message.reply_text("🔎 Analyzing YouTube Playlist...")
+        status_msg = await update.message.reply_text(t("opening_playlist"))
         await start_youtube_playlist_download(update, context, playlist_id, status_msg)
         return
 
@@ -340,14 +303,14 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not match:
         if pl_match:
             playlist_id = pl_match.group(1)
-            status_msg = await update.message.reply_text("🔎 Analyzing YouTube Playlist...")
+            status_msg = await update.message.reply_text(t("opening_playlist"))
             await start_youtube_playlist_download(update, context, playlist_id, status_msg)
             return
-        await update.message.reply_text("❌ Invalid YouTube link format.")
+        await update.message.reply_text(t("link_failed"))
         return
         
     vid = match.group(1)
-    status_msg = await update.message.reply_text("⏳ Processing YouTube track...")
+    status_msg = await update.message.reply_text(t("getting_song"))
     
     try:
         # دریافت مستقیم اطلاعات ترک به جای سرچ اشتباه روی هش ویدیو
@@ -372,8 +335,8 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     if userbot_status.get('is_connected') and not telegram_leech_service.leech_already_exhausted(url):
         try:
             await status_msg.edit_text(
-                f"⚡️ Fetching *{title}* via Cloud Engine...",
-                parse_mode=ParseMode.MARKDOWN,
+                t("getting", title=html.escape(title or "the song")),
+                parse_mode=ParseMode.HTML,
             )
         except Exception:
             pass
@@ -392,11 +355,10 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     if pl_match:
         playlist_id = pl_match.group(1)
         keyboard = InlineKeyboardMarkup([
-            [button("🗂 Download Full Playlist", PRIMARY, callback_data=f"dl_yt_pl:{playlist_id}")]
+            [button("🗂 Get the whole playlist", PRIMARY, callback_data=f"dl_yt_pl:{playlist_id}")]
         ])
         await update.message.reply_text(
-            f"💡 *This track is part of a playlist!*\nTap below to download all tracks from this playlist:",
-            parse_mode=ParseMode.MARKDOWN,
+            t("part_of_playlist"),
             reply_markup=keyboard
         )
 
@@ -405,13 +367,14 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not await check_quota_and_channel_membership(update, context):
         return
 
-    status_msg = await update.message.reply_text("🔎 Analyzing Spotify link...")
+    status_msg = await update.message.reply_text(t("opening_link"))
     
     # پردازش شبکه اسپاتیفای در پس‌زمینه
     sp_data = await asyncio.to_thread(spotify_keyless.parse_link, url)
     
     if sp_data.get('status') == 'error':
-        await status_msg.edit_text(f"❌ {sp_data.get('message')}")
+        logger.warning(f"Spotify link failed: {sp_data.get('message')}")
+        await status_msg.edit_text(t("link_failed"))
         return
 
     # --- Case 1: Single Track ---
@@ -436,7 +399,7 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         # ⚡️ Fast-Track 2: Direct High-Speed Telegram Cloud Leech (320kbps Original)
         userbot_status = telegram_leech_service.get_status()
         if userbot_status.get('is_connected'):
-            await status_msg.edit_text(f"⚡️ Fetching *{title}* via Cloud Engine (320kbps)...", parse_mode=ParseMode.MARKDOWN)
+            await status_msg.edit_text(t("getting", title=html.escape(title or "the song")), parse_mode=ParseMode.HTML)
             leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(url)
             if leech_ok and leech_data.get('file_id'):
                 delivered = await deliver_instant_cached_track(update, context, leech_data, status_msg)
@@ -445,13 +408,12 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
             logger.info(f"Cloud leech skipped/failed ({leech_reason}), falling back to YouTube matching...")
 
         # 🔄 Fallback: YouTube Search and Huey queue
-        await status_msg.edit_text(f"🔎 Matching *{title}* on global database...", parse_mode=ParseMode.MARKDOWN)
         from telegram.constants import ChatAction
         try: await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
         except Exception: pass
         vid = await asyncio.to_thread(yt_service.find_best_match, sp_data['search_query'], title, artist, duration)
         if not vid:
-            await status_msg.edit_text("❌ Could not find an authentic match for this specific track.")
+            await status_msg.edit_text(t("song_not_found"))
             return
 
         await dispatch_to_huey(update, context, vid, title, artist, status_msg, cover_url=cover_url, duration=duration, spotify_url=url)
@@ -463,8 +425,8 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         cover_url = sp_data.get('cover')
         
         await status_msg.edit_text(
-            f"📥 Found *{len(tracks)}* tracks in *{playlist_name}*.\nInitializing download engine...",
-            parse_mode=ParseMode.MARKDOWN
+            t("getting_playlist", name=html.escape(playlist_name or "Playlist"), count=len(tracks)),
+            parse_mode=ParseMode.HTML
         )
         
         from core.tasks import download_playlist_batch
@@ -496,13 +458,14 @@ async def handle_soundcloud_link(update: Update, context: ContextTypes.DEFAULT_T
     if not await check_quota_and_channel_membership(update, context):
         return
 
-    status_msg = await update.message.reply_text("🔎 Analyzing SoundCloud link...")
+    status_msg = await update.message.reply_text(t("opening_link"))
     
     # واکشی متادیتا با سرویس ساندکلاد
     sc_data = await asyncio.to_thread(soundcloud_service.extract_info, url)
     
     if sc_data.get('status') == 'error':
-        await status_msg.edit_text(f"❌ {sc_data.get('message', 'Failed to fetch SoundCloud link.')}")
+        logger.warning(f"SoundCloud link failed: {sc_data.get('message')}")
+        await status_msg.edit_text(t("link_failed"))
         return
 
     # --- Case 1: Single Track ---
@@ -513,7 +476,6 @@ async def handle_soundcloud_link(update: Update, context: ContextTypes.DEFAULT_T
         duration = sc_data.get('duration')
         vid = sc_data['id']
 
-        await status_msg.edit_text(f"📥 Found *{title}* on SoundCloud.\nAdding to queue...", parse_mode=ParseMode.MARKDOWN)
         await dispatch_to_huey(update, context, vid, title, artist, status_msg, cover_url=cover_url, duration=duration)
 
     # --- Case 2: Playlist / Set ---
@@ -523,12 +485,12 @@ async def handle_soundcloud_link(update: Update, context: ContextTypes.DEFAULT_T
         cover_url = sc_data.get('cover')
 
         if not tracks:
-            await status_msg.edit_text("❌ No playable tracks found in this SoundCloud set.")
+            await status_msg.edit_text(t("playlist_empty"))
             return
 
         await status_msg.edit_text(
-            f"📥 Found *{len(tracks)}* tracks in *{set_name}*.\nInitializing download engine...",
-            parse_mode=ParseMode.MARKDOWN
+            t("getting_playlist", name=html.escape(set_name or "Playlist"), count=len(tracks)),
+            parse_mode=ParseMode.HTML
         )
 
         from core.tasks import download_playlist_batch
@@ -589,12 +551,12 @@ async def deliver_instant_cached_track(update: Update, context: ContextTypes.DEF
 
         base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
         hub_url = f"{base_url}/live/{session_token}"
-        reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Open Player", url=hub_url)]])
+        reply_markup = InlineKeyboardMarkup([[button("▶️ Open Player", url=hub_url)]])
 
     final_title = cached_track.get('title') or "Unknown Track"
     final_artist = cached_track.get('performer') or "Unknown Artist"
     hub_link = f"[{d_name}]({hub_url})" if session_token else ""
-    user_caption = f"🎧 *{final_title}*\n👤 {final_artist}" + (f"\n📡 Added to: {hub_link}" if session_token else "")
+    user_caption = f"🎧 *{final_title}*\n👤 {final_artist}" + (f"\n📺 Added to {hub_link}" if session_token else "")
 
     delivery_res = await deliver_audio_safe(
         local_bot=context.bot,
@@ -683,16 +645,13 @@ async def dispatch_to_huey(update: Update, context: ContextTypes.DEFAULT_TYPE, v
 
     if role == 'admin':
         user_prio = 100
-        prio_label = "👑 VIP Admin"
     elif role == 'pro' or ref_count >= 3:
         user_prio = 80
-        prio_label = "⚡️ Fast-Track VIP"
     else:
         user_prio = 40
-        prio_label = "Standard Queue"
 
     try:
-        await status_msg.edit_text(f"⏳ *{title}* added to queue ({prio_label})...", parse_mode=ParseMode.MARKDOWN)
+        await status_msg.edit_text(t("getting", title=html.escape(title or "the song")), parse_mode=ParseMode.HTML)
     except Exception:
         pass
     
@@ -718,41 +677,19 @@ async def show_referral_info(update: Update, context: ContextTypes.DEFAULT_TYPE)
     count, quota, role = await asyncio.to_thread(get_user_referral_stats, user.id)
     bot_username = Config.BOT_USERNAME
     invite_link = f"https://t.me/{bot_username}?start=ref_{user.id}"
-    share_text = f"🎵 Listen and download high-quality 320kbps music with full lyrics on Lyraz!\nJoin here: {invite_link}"
+    share_text = f"🎵 Get any song on Telegram with Lyraz, lyrics included."
     share_url = f"https://t.me/share/url?url={urllib.parse.quote(invite_link)}&text={urllib.parse.quote(share_text)}"
     
-    if role in ['admin', 'pro']:
-        role_badge = "👑 *PRO (Unlimited Access)*"
-    else:
-        role_badge = f"⚡️ *{quota} Tracks / Day*"
-        
-    remaining = max(0, 3 - count)
-    if remaining > 0 and role not in ['admin', 'pro']:
-        target_info = f"Invite *{remaining} more friend{'s' if remaining > 1 else ''}* to unlock lifetime PRO status!"
-    else:
-        target_info = "🎉 You've unlocked permanent PRO status!"
+    plan = "👑 PRO, unlimited" if role in ['admin', 'pro'] else f"{quota} downloads a day"
+    card_text = t("invite", count=count, plan=plan, link=invite_link)
 
-    card_text = (
-        "🎁 *Invite Friends & Get Unlimited Music!*\n\n"
-        "Share your personal invite link with friends. For every friend who joins:\n"
-        "• ⚡️ *+25 Extra Daily Downloads* permanently added to your quota\n"
-        "• 👑 *Invite 3 Friends* to unlock lifetime *PRO Status* (Unlimited downloads at 320kbps!)\n\n"
-        f"📊 *Your Referral Stats:*\n"
-        f"• Friends Invited: *{count} / 3*\n"
-        f"• Current Status: {role_badge}\n"
-        f"💡 {target_info}\n\n"
-        f"🔗 *Your Personal Invite Link:*\n"
-        f"`{invite_link}`"
-    )
-    
     buttons = [
-        [button("🚀 Share with Friends", PRIMARY, url=share_url)],
-        [InlineKeyboardButton("🌐 Open Web Player", url=Config.BASE_URL or "https://lyraz.ir")]
+        [button("🚀 Share with friends", PRIMARY, url=share_url)]
     ]
     
     await update.message.reply_text(
         card_text,
-        parse_mode=ParseMode.MARKDOWN,
+        parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(buttons),
         disable_web_page_preview=True
     )
@@ -796,26 +733,23 @@ async def render_queue_info(user_id, token):
 
     if not items:
         text = (
-            f"📋 <b>Live Queue: {safe_hub}</b>\n"
-            f"──────────────────────\n"
-            f"📭 <i>The queue is currently empty.</i>\n\n"
-            f"💡 <i>Tip: Send any song name, Spotify, or YouTube link to start playing live!</i>"
+            f"📋 <b>Queue: {safe_hub}</b>\n\n"
+            f"It's empty. Send a song name or link to start playing."
         )
         markup = get_queue_keyboard(token, is_admin=is_admin, total_items=0, has_active=False, is_playing=is_playing)
         return text, markup
 
-    text = f"📋 <b>Live Queue: {safe_hub}</b> ({len(items)} tracks)\n"
-    text += "──────────────────────\n"
+    text = f"📋 <b>Queue: {safe_hub}</b>\n\n"
 
     if active_items:
         current = active_items[0]
         cur_title = safe_text(current.get('title'), 'Unknown Track')
         cur_artist = safe_text(current.get('performer'), 'Unknown Artist')
-        text += f"▶️ <b>Now Playing:</b>\n   🎵 <b>{cur_title}</b> — <i>{cur_artist}</i>\n\n"
+        text += f"▶️ <b>Now playing</b>\n   🎵 <b>{cur_title}</b> — <i>{cur_artist}</i>\n\n"
         
         upcoming = active_items[1:10]
         if upcoming:
-            text += "⏳ <b>Up Next:</b>\n"
+            text += "⏳ <b>Up next</b>\n"
             for i, it in enumerate(upcoming, 1):
                 t_title = safe_text(it.get('title'), 'Unknown Track')
                 t_artist = safe_text(it.get('performer'), 'Unknown Artist')
@@ -823,12 +757,11 @@ async def render_queue_info(user_id, token):
             if len(active_items) > 10:
                 text += f"\n<i>... and {len(active_items) - 10} more in queue</i>\n"
     else:
-        text += "⏹ <b>Queue Playback Finished</b>\n"
-        text += "<i>All songs in the queue have finished playing.</i>\n\n"
+        text += "⏹ All songs have finished playing.\n\n"
 
     if played_items:
         recent_played = played_items[-5:]
-        text += "📜 <b>Recently Played:</b>\n"
+        text += "📜 <b>Recently played</b>\n"
         for i, it in enumerate(recent_played, 1):
             p_title = safe_text(it.get('title'), 'Unknown Track')
             p_artist = safe_text(it.get('performer'), 'Unknown Artist')
@@ -837,7 +770,7 @@ async def render_queue_info(user_id, token):
             text += f"   <i>(+ {len(played_items) - 5} earlier tracks)</i>\n"
 
     if not active_items:
-        text += "\n💡 <i>Send any song or tap <b>Search Music</b> below to queue more!</i>"
+        text += "\nSend another song to keep going."
 
     markup = get_queue_keyboard(token, is_admin=is_admin, total_items=len(items), has_active=has_active, is_playing=is_playing)
     return text, markup
@@ -845,16 +778,14 @@ async def render_queue_info(user_id, token):
 async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Restores the bottom reply keyboard immediately"""
     await update.message.reply_text(
-        "👇 *Main Navigation Menu:*\nUse the buttons below to control your Hub, search, or download music:",
-        parse_mode=ParseMode.MARKDOWN,
+        t("menu"),
         reply_markup=get_main_menu_keyboard()
     )
 
 async def close_menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Removes the reply keyboard completely"""
     await update.message.reply_text(
-        "⌨️ <b>Menu keyboard hidden.</b>\nTap the Telegram <b>Menu</b> button or type /menu anytime to bring it back.",
-        parse_mode=ParseMode.HTML,
+        t("menu_hidden"),
         reply_markup=ReplyKeyboardRemove()
     )
 
@@ -866,7 +797,7 @@ async def send_no_hub_prompt(update: Update):
         internal_uid = get_user_id(user.id)
         return bool(internal_uid and get_active_sessions(internal_uid))
 
-    text, markup = no_hub_prompt(user, owns_hubs=await asyncio.to_thread(owns_hubs))
+    text, markup = no_hub_prompt(owns_hubs=await asyncio.to_thread(owns_hubs))
     await update.effective_message.reply_text(
         text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
     )
@@ -875,6 +806,7 @@ async def handle_queue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /queue command"""
     user = update.effective_user
     if not user: return
+    context.user_data.pop('renaming', None)
     token = await asyncio.to_thread(get_user_session_token, user.id)
     if not token:
         await send_no_hub_prompt(update)
@@ -896,10 +828,9 @@ async def leave_hub_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_no_hub_prompt(update)
         return
     session = await asyncio.to_thread(get_session_info, current_token)
-    d_name = (session['device_name'] or f"Hub-{current_token[:4]}") if session else "Hub"
     await asyncio.to_thread(leave_user_session, user.id)
     await update.message.reply_text(
-        t(user, "left_hub", name=html.escape(d_name)),
+        t("left_hub", name=hub_html(session, current_token)),
         parse_mode=ParseMode.HTML,
         reply_markup=get_main_menu_keyboard()
     )
@@ -913,6 +844,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text: 
         return
     text = update.message.text.strip()
+    # Any next message ends a pending rename; only plain text (no menu button, no link) becomes the name
+    renaming = context.user_data.pop('renaming', None)
     
     if text.lower() in ["بستن منو", "بستن کیبورد", "close menu", "hide menu", "close", "hide", "/close", "/hide"]:
         await close_menu_cmd(update, context)
@@ -924,22 +857,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     if text in ["📖 Setup Guide", "❓ Help", "📖 Guide"]: 
         await update.message.reply_text(
-            t(user, "guide"),
+            t("guide"),
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[site_button(user, PRIMARY)], [search_button(user)]]),
+            reply_markup=InlineKeyboardMarkup([[site_button(PRIMARY)], [search_button()]]),
             disable_web_page_preview=True
         )
         return
 
     if text in ["🔍 Search Music", "🔍 Search"]:
         await update.message.reply_text(
-            t(user, "search_help"),
-            reply_markup=InlineKeyboardMarkup([[search_button(user, PRIMARY)]])
+            t("search_help"),
+            reply_markup=InlineKeyboardMarkup([[search_button(PRIMARY)]])
         )
         return
         
     if text in ["📥 Download Link", "📥 Download"]:
-        await update.message.reply_text(t(user, "send_link"), parse_mode=ParseMode.HTML)
+        await update.message.reply_text(t("send_link"), parse_mode=ParseMode.HTML)
         return
 
     if text in ["🎁 Invite Friends", "🎁 Invite", "🎁 Referral"]:
@@ -954,11 +887,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
         remote_url = f"{base_url}/remote/{token}"
         remote_args = {"web_app": WebAppInfo(url=remote_url)} if remote_url.startswith('https') else {"url": remote_url}
-        remote_btn = button("📱 Open Remote Control", PRIMARY, **remote_args)
+        remote_btn = button("🎛 Open Remote Control", PRIMARY, **remote_args)
+        session = await asyncio.to_thread(get_session_info, token)
         await update.message.reply_text(
-            "🎛 *Hub Mobile Remote Control*\n\n"
-            "Tap below to manage playback, volume, and the playlist queue from your phone:",
-            parse_mode=ParseMode.MARKDOWN,
+            t("remote", hub=hub_html(session, token)),
+            parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[remote_btn]])
         )
         return
@@ -977,36 +910,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(plain, reply_markup=q_markup)
         return
 
-    # --- Renaming Flow (Multi-layered: context.user_data + Reply-To-Message) ---
-    is_reply_to_naming = False
-    if update.message.reply_to_message:
-        orig_text = update.message.reply_to_message.text or ""
-        if any(k in orig_text.lower() for k in ["enter a name", "enter a new name", "rename", "hub activated"]):
-            is_reply_to_naming = True
-
-    if 'renaming_token' in context.user_data or is_reply_to_naming:
-        token = context.user_data.get('renaming_token') or (get_user_current_session(user.id) if user else None)
-        if token:
-            await asyncio.to_thread(set_device_name, token, text)
-            if 'renaming_token' in context.user_data:
-                del context.user_data['renaming_token']
-            
-            base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "http://localhost:5000"
-            live_url = f"{base_url}/live/{token}"
-            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Open Web Player", url=live_url)]])
-            
-            # 🔥 Fix: Always restore the persistent reply keyboard after ForceReply completion
-            await update.message.reply_text(
-                f"✅ Hub successfully renamed to: *{text}*",
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=get_main_menu_keyboard()
-            )
-            await update.message.reply_text(
-                "⚡️ Hub links:",
-                reply_markup=reply_markup
-            )
-            return
-
     # --- Smart Link Detection ---
     if re.match(r'(https?://)?(www\.)?(youtube\.com|youtu\.be|music\.youtube\.com)/.+', text):
         await handle_youtube_link(update, context, text)
@@ -1020,12 +923,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_soundcloud_link(update, context, text)
         return
 
+    if renaming and time.time() - renaming['at'] < RENAME_TIMEOUT:
+        await save_hub_name(update, context, renaming['token'], text)
+        return
+
     # --- Interactive Search Results with Pagination (Reddit UX Best Practice) ---
-    status_msg = await update.message.reply_text(t(user, "searching", query=html.escape(text)), parse_mode=ParseMode.HTML)
+    status_msg = await update.message.reply_text(t("searching", query=html.escape(text)), parse_mode=ParseMode.HTML)
     try:
         results = await asyncio.to_thread(yt_service.search, text)
         if not results:
-            await status_msg.edit_text(t(user, "search_empty"))
+            await status_msg.edit_text(t("search_empty"))
             return
 
         # Store in user session cache for pagination
@@ -1035,7 +942,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
 
         has_hub = bool(await asyncio.to_thread(get_user_current_session, user.id))
-        msg_text, markup = build_search_keyboard(results, text, user, has_hub, page=0, page_size=4)
+        msg_text, markup = build_search_keyboard(results, text, has_hub, page=0, page_size=4)
         await status_msg.edit_text(
             msg_text,
             parse_mode=ParseMode.HTML,
@@ -1043,50 +950,88 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.error(f"Text Search Error: {e}")
-        await status_msg.edit_text(t(user, "search_error"))
+        await status_msg.edit_text(t("search_error"))
 
 # ==========================================
 # 🎵 OTHER HANDLERS
 # ==========================================
 
-async def list_devices(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    
-    def fetch_devices_data():
+async def load_hubs(user):
+    """(Hubs of the user plus the one they joined as a guest, token of the active Hub)"""
+    def fetch():
         internal_uid = get_user_id(user.id)
         current_token = get_user_current_session(user.id)
-        sessions = get_active_sessions(internal_uid)
-        session_list = [dict(s) for s in sessions]
-        
-        if current_token:
-            is_owned = any(s['token'] == current_token for s in session_list)
-            if not is_owned:
-                guest_session = get_session_info(current_token)
-                if guest_session:
-                    fake_session = dict(guest_session)
-                    fake_session['is_guest_entry'] = True
-                    session_list.insert(0, fake_session)
-        return current_token, session_list
+        hubs = [dict(s) for s in get_active_sessions(internal_uid)]
+        if current_token and all(h['token'] != current_token for h in hubs):
+            joined = get_session_info(current_token)
+            if joined:
+                hubs.insert(0, {**dict(joined), 'is_guest_entry': joined['admin_id'] != internal_uid})
+            else:
+                current_token = None
+        hubs.sort(key=lambda h: h['token'] != current_token)  # active first, then most recent
+        return hubs, current_token
+    return await asyncio.to_thread(fetch)
 
-    current_token, session_list = await asyncio.to_thread(fetch_devices_data)
+async def render_hub_list(user, page=0):
+    """(text, keyboard) of the one-message Hub list"""
+    hubs, current_token = await load_hubs(user)
+    if not hubs:
+        return no_hub_prompt()
+    active = next((h for h in hubs if h['token'] == current_token), None)
+    status = t("hub_list_active", hub=hub_html(active, current_token)) if active else t("hub_list_inactive")
+    return t("hub_list", status=status + "\n"), get_hub_list_keyboard(hubs, current_token, page)
 
-    if not session_list:
-        await send_no_hub_prompt(update)
+async def render_hub_card(user, token):
+    """(text, keyboard) of a single Hub, or None when it no longer exists"""
+    def fetch():
+        return get_session_info(token), get_user_id(user.id), get_user_current_session(user.id)
+    session, internal_uid, current_token = await asyncio.to_thread(fetch)
+    if not session or session['status'] == 'removed':
+        return None
+    is_admin = session['admin_id'] == internal_uid
+    is_current = token == current_token
+    text = t("hub_card_active" if is_current else "hub_card_inactive", hub=hub_html(session, token))
+    if not is_admin:
+        text += t("hub_card_guest")
+    try:
+        last_used = datetime.strptime(str(session['last_active_at'])[:10], "%Y-%m-%d")
+        text += t("hub_card_last_used", date=f"{last_used.day} {last_used:%b %Y}")
+    except ValueError:
+        pass
+    return text, get_hub_card_keyboard(token, is_current, is_admin=is_admin)
+
+async def edit_html(query, text, markup):
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+async def show_hub_card(query, user, token):
+    """Show one Hub inside the tapped message; fall back to the list when it's gone"""
+    await edit_html(query, *(await render_hub_card(user, token) or await render_hub_list(user)))
+
+async def save_hub_name(update, context, token, text):
+    name = " ".join(text.split())
+    if len(name) > HUB_NAME_LIMIT:
+        context.user_data['renaming'] = {'token': token, 'at': time.time()}
+        await update.message.reply_text(
+            t("rename_too_long", limit=HUB_NAME_LIMIT), reply_markup=get_cancel_rename_keyboard(token)
+        )
         return
+    await asyncio.to_thread(set_device_name, token, name)
+    await update.message.reply_text(
+        t("renamed", hub=html.escape(name)),
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[my_hubs_button()]])
+    )
 
-    await update.effective_message.reply_text("📡 *Your Live Hubs:*\n_Select a Hub to make it active, or share its Live Player link._", parse_mode=ParseMode.MARKDOWN)
-    for sess in session_list:
-        token = sess['token']
-        d_name = sess['device_name'] or f"Hub-{token[:4]}"
-        is_cur = (token == current_token)
-        
-        is_guest = sess.get('is_guest_entry', False)
-        is_admin = not is_guest
-        
-        label = f"👤 {d_name} (Guest Mode)" if is_guest else f"📡 {d_name}"
-        if is_cur: label = f"🟢 {d_name} (Active Hub)"
-        
-        await update.effective_message.reply_text(label, reply_markup=get_smart_buttons(token, is_cur, is_admin=is_admin))
+async def list_devices(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('renaming', None)
+    text, markup = await render_hub_list(update.effective_user)
+    await update.effective_message.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
+    )
 
 async def show_queue_in_place(query, user_id, token):
     """Re-render the queue inside the message whose button was tapped"""
@@ -1105,7 +1050,7 @@ async def show_queue_in_place(query, user_id, token):
 # answer to a tap, so answering them early would hide that message.
 SELF_ANSWERING_CALLBACKS = (
     "verify_channel_membership", "dl_yt_pl:", "noop", "sp_", "q_skip_", "q_refresh_",
-    "q_clearyes_", "q_toggle_", "leave_", "open_my_hubs"
+    "q_clearyes_", "q_toggle_", "leave_", "select_", "hubrmyes_"
 )
 
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1115,16 +1060,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
     user = query.from_user
     
-    def process_callback_db(target_token, is_select=False):
-        if is_select:
-            update_user_session(user.id, target_token)
-            
-        c_token = get_user_current_session(user.id)
-        sess = get_session_info(target_token)
-        internal_uid = get_user_id(user.id)
-        is_admin = sess['admin_id'] == internal_uid if sess else False
-        d_name = sess['device_name'] or f"Hub-{target_token[:4]}" if sess else "Unknown"
-        return c_token, is_admin, d_name
+    context.user_data.pop('renaming', None)  # any other tap cancels a pending rename
 
     if data == "verify_channel_membership":
         is_member = True
@@ -1139,72 +1075,82 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 break
 
         if is_member:
-            await query.answer("✅ Verified! Your quota has been extended.", show_alert=True)
+            await query.answer("✅ Thanks for joining!")
             await query.edit_message_text(
-                "🎉 *Membership Verified!*\n\nYour download access has been extended. Paste any Spotify or YouTube link to start!",
-                parse_mode=ParseMode.MARKDOWN
+                t("quota_verified"),
+                parse_mode=ParseMode.HTML
             )
         else:
-            await query.answer("❌ You haven't joined yet! Please join the channel first.", show_alert=True)
+            await query.answer("You haven't joined yet. Join the channel first, then tap this again.", show_alert=True)
         return
 
-    elif data.startswith("select_"):
-        target_token = data.split("_")[1]
-        _, is_admin, d_name = await asyncio.to_thread(process_callback_db, target_token, True)
-        
-        await query.edit_message_reply_markup(reply_markup=get_smart_buttons(target_token, True, is_admin=is_admin))
-        await context.bot.send_message(user.id, f"✅ Active Hub switched to: *{d_name}*", parse_mode=ParseMode.MARKDOWN)
+    elif data == "open_my_hubs":
+        await edit_html(query, *await render_hub_list(user))
 
-    elif data.startswith("manage_"):
-        token = data.split("_")[1]
-        current_token, is_admin, _ = await asyncio.to_thread(process_callback_db, token, False)
-        is_cur = (token == current_token)
-        
-        await query.edit_message_reply_markup(reply_markup=get_smart_buttons(token, is_cur, is_admin=is_admin))
+    elif data.startswith("hubs_"):
+        await edit_html(query, *await render_hub_list(user, page=int(data.removeprefix("hubs_"))))
+
+    elif data.startswith(("hub_", "manage_")):  # manage_: buttons of older messages
+        await show_hub_card(query, user, data.split("_", 1)[1])
+
+    elif data.startswith("select_"):
+        token = data.removeprefix("select_")
+        session = await asyncio.to_thread(get_session_info, token)
+        if session and session['status'] != 'removed':
+            await asyncio.to_thread(update_user_session, user.id, token)
+            await query.answer(f"✅ Songs you send now play on {hub_name(session, token)}"[:200])
+        else:
+            await query.answer("This Hub no longer exists.", show_alert=True)
+        await show_hub_card(query, user, token)
 
     elif data.startswith("rename_"):
-        token = data.split("_")[1]
-        
-        def check_admin():
-            sess = get_session_info(token)
-            return sess, sess['admin_id'] == get_user_id(user.id) if sess else False
-            
-        sess, is_admin = await asyncio.to_thread(check_admin)
-        
-        if not is_admin:
-            await context.bot.send_message(user.id, "⛔️ Access Denied. You are not the administrator of this Hub.")
+        token = data.removeprefix("rename_")
+        session, internal_uid = await asyncio.to_thread(lambda: (get_session_info(token), get_user_id(user.id)))
+        if not session or session['admin_id'] != internal_uid:
+            await show_hub_card(query, user, token)
             return
-            
-        context.user_data['renaming_token'] = token
-        await context.bot.send_message(
-            user.id, 
-            f"✍️ Enter a new name for `{sess['device_name'] or 'Hub'}`:", 
-            parse_mode=ParseMode.MARKDOWN, 
-            reply_markup=ForceReply(selective=True)
-        )
+        context.user_data['renaming'] = {'token': token, 'at': time.time()}
+        await edit_html(query, t("rename_prompt", hub=hub_html(session, token)), get_cancel_rename_keyboard(token))
+
+    elif data.startswith("hubrm_"):
+        token = data.removeprefix("hubrm_")
+        session = await asyncio.to_thread(get_session_info, token)
+        await edit_html(query, t("hub_remove_confirm", hub=hub_html(session, token)), get_remove_hub_keyboard(token))
+
+    elif data.startswith("hubrmyes_"):
+        token = data.removeprefix("hubrmyes_")
+        def do_remove():
+            if not remove_hub(token, get_user_id(user.id)):
+                return False
+            if get_user_current_session(user.id) == token:
+                leave_user_session(user.id)
+            return True
+        removed = await asyncio.to_thread(do_remove)
+        await query.answer("🗑 Hub removed" if removed else "Only the owner can remove this Hub.", show_alert=not removed)
+        await edit_html(query, *await render_hub_list(user))
 
     elif data.startswith("dl_yt_pl:"):
         pl_id = data.split(":", 1)[1]
         try:
-            await query.answer("📥 Initializing playlist download...", show_alert=False)
-            status_msg = await query.message.reply_text("🔎 Fetching playlist tracks from YouTube...")
+            await query.answer()
+            status_msg = await query.message.reply_text(t("opening_playlist"))
             await start_youtube_playlist_download(update, context, pl_id, status_msg)
         except Exception as e:
             logger.error(f"Error starting playlist callback download: {e}")
-            await query.message.reply_text("❌ Failed to initiate playlist download.")
+            await query.message.reply_text(t("link_failed"))
 
     elif data.startswith("dl_"):
         vid = data[3:]
         try:
-            await query.edit_message_text("⏳ Processing selected track...", parse_mode=ParseMode.MARKDOWN)
+            await query.edit_message_text(t("getting_song"))
             info = await asyncio.to_thread(yt_service.get_video_info, vid)
             if info:
                 await dispatch_to_huey(update, context, vid, info['title'], info['artist'], query.message)
             else:
-                await query.edit_message_text("❌ Failed to fetch track information.")
+                await query.edit_message_text(t("song_failed"))
         except Exception as e:
             logger.error(f"Callback dl_ error: {e}")
-            await query.edit_message_text("❌ An error occurred while queuing the track.")
+            await query.edit_message_text(t("song_failed"))
 
     elif data == "noop":
         await query.answer()
@@ -1214,14 +1160,13 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target_page = int(data.replace("sp_", ""))
             search_cache = context.user_data.get('search_cache')
             if not search_cache or not search_cache.get('results'):
-                await query.answer("⚠️ Search expired. Please type a new search.", show_alert=True)
+                await query.answer("This search is too old. Send the song name again.", show_alert=True)
                 return
 
             has_hub = bool(await asyncio.to_thread(get_user_current_session, user.id))
             msg_text, markup = build_search_keyboard(
                 search_cache['results'], 
                 search_cache['query'], 
-                user,
                 has_hub,
                 page=target_page, 
                 page_size=4
@@ -1255,7 +1200,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         allowed = await asyncio.to_thread(do_skip_db)
         if not allowed:
-            await query.answer("⛔️ Only Hub Admin can skip tracks.", show_alert=True)
+            await query.answer("Only the Hub owner can skip songs.", show_alert=True)
             return
 
         await notify_web_container({
@@ -1263,22 +1208,21 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'action': 'next',
             'session_token': target_token
         })
-        await query.answer("⏭ Skipped to next track!")
+        await query.answer("⏭ Skipped")
         await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("q_refresh_"):
         target_token = data.replace("q_refresh_", "")
-        await query.answer("🔄 Queue refreshed!")
+        await query.answer("🔄 Updated")
         await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("q_clear_"):
         target_token = data.replace("q_clear_", "")
         hub = await asyncio.to_thread(get_session_info, target_token)
-        d_name = (hub['device_name'] if hub else None) or f"Hub-{target_token[:4]}"
         await query.edit_message_text(
-            t(user, "clear_confirm", name=html.escape(d_name)),
+            t("clear_confirm", name=hub_html(hub, target_token)),
             parse_mode=ParseMode.HTML,
-            reply_markup=get_clear_confirm_keyboard(user, target_token)
+            reply_markup=get_clear_confirm_keyboard(target_token)
         )
 
     elif data.startswith("q_clearyes_"):
@@ -1302,7 +1246,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         allowed = await asyncio.to_thread(do_clear_db)
         if not allowed:
-            await query.answer("⛔️ Only Hub Admin can clear the queue.", show_alert=True)
+            await query.answer("Only the Hub owner can clear the queue.", show_alert=True)
             return
 
         await notify_web_container({
@@ -1310,7 +1254,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'action': 'clear_queue',
             'session_token': target_token
         })
-        await query.answer("🗑 Queue cleared!")
+        await query.answer("🗑 Queue cleared")
         await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("q_toggle_"):
@@ -1336,7 +1280,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         allowed, new_status = await asyncio.to_thread(toggle_playback_db)
         if not allowed or not new_status:
-            await query.answer("⛔️ Only Hub Admin can control playback.", show_alert=True)
+            await query.answer("Only the Hub owner can pause or play.", show_alert=True)
             return
 
         cmd_action = 'pause' if new_status == 'paused' else 'play'
@@ -1346,27 +1290,22 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'session_token': target_token,
             'server_now': time.time()
         })
-        msg_toast = "⏸ Playback Paused" if new_status == 'paused' else "▶️ Playback Resumed"
+        msg_toast = "⏸ Paused" if new_status == 'paused' else "▶️ Playing"
         await query.answer(msg_toast)
         await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("leave_"):
         target_token = data.replace("leave_", "")
         left = await asyncio.to_thread(get_session_info, target_token)
-        d_name = (left['device_name'] if left else None) or f"Hub-{target_token[:4]}"
         await asyncio.to_thread(leave_user_session, user.id)
-        await query.answer("🚪 Disconnected from Hub.")
+        await query.answer("🚪 You left the Hub")
         try:
             await query.edit_message_text(
-                t(user, "left_hub", name=html.escape(d_name)),
+                t("left_hub", name=hub_html(left, target_token)),
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[my_hubs_button(user)]])
+                reply_markup=InlineKeyboardMarkup([[my_hubs_button()]])
             )
         except Exception: pass
-
-    elif data == "open_my_hubs":
-        await query.answer()
-        await list_devices(update, context)
 
     elif data == "cancel_search":
         try: await query.message.delete()
@@ -1593,10 +1532,10 @@ async def youtube_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else: title, artist = meta_part, "Unknown"
 
         title, artist = title.strip(), artist.strip()
-        status_msg = await update.message.reply_text(f"⏳ Processing track...")
+        status_msg = await update.message.reply_text(t("getting_song"))
         await dispatch_to_huey(update, context, vid, title, artist, status_msg)
     except Exception as e:
-        await update.message.reply_text("❌ Error processing your request.")
+        await update.message.reply_text(t("song_failed"))
 
 async def handle_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pass
@@ -1660,19 +1599,16 @@ async def vault_repair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bar = "█" * filled + "░" * (10 - filled)
 
     msg = (
-        f"🛠 *گزارش وضعیت بازسازی مخزن (Vault Repair)*\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"📦 *کل قطعات نیازمند اصلاح:* `{s['total']}`\n"
-        f"✅ *اصلاح و تکمیل شده:* `{s['completed']}` ({s['percent']}%)\n"
-        f"⏳ *در صف یا در حال پردازش:* `{s['in_progress']}`\n"
-        f"❌ *ناموفق:* `{s['failed']}`\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"📊 *پیشرفت:* `[{bar}]` *{s['percent']}%*\n\n"
-        f"💡 _این تسک‌ها با اولویت پایین (Priority 5) در پس‌زمینه اجرا می‌شوند و دانلودهای کاربران زنده همیشه اولویت بالاتر دارند._\n\n"
-        f"دستورات:\n"
-        f"• `/repair` یا `/vault_status` - مشاهده درصد پیشرفت زنده\n"
-        f"• `/repair start` - اسکن مجدد و شارژ صف اصلاح\n"
-        f"• `/repair lyrics` - استخراج و کش دسته‌جمعی لیریک از LRCLIB\n"
-        f"• `/repair purge_recent` - پاک‌سازی کش آهنگ‌های ۲۴ ساعت گذشته جهت دانلود تازه و بی‌نقص"
+        f"🛠 *Vault repair*\n\n"
+        f"📦 To fix: `{s['total']}`\n"
+        f"✅ Fixed: `{s['completed']}` ({s['percent']}%)\n"
+        f"⏳ Waiting or running: `{s['in_progress']}`\n"
+        f"❌ Failed: `{s['failed']}`\n\n"
+        f"`[{bar}]` *{s['percent']}%*\n\n"
+        f"_Runs in the background at low priority, so user downloads always go first._\n\n"
+        f"• `/repair`: show progress\n"
+        f"• `/repair start`: scan again and refill the repair queue\n"
+        f"• `/repair lyrics`: fetch missing lyrics from LRCLIB\n"
+        f"• `/repair purge_recent`: clear songs cached in the last 24 hours"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)

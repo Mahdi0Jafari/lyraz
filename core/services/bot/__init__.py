@@ -26,12 +26,12 @@ async def on_post_init(application):
     """Auto-sync vault tracks from channel and configure native Telegram bot menu button"""
     try:
         commands = [
-            BotCommand("menu", "📌 Main Navigation Menu"),
-            BotCommand("close", "⌨️ Hide Menu Keyboard"),
-            BotCommand("start", "🚀 Start / Connect to Hub"),
-            BotCommand("queue", "📋 Playback Queue & Controls"),
-            BotCommand("devices", "📺 My Connected Live Hubs"),
-            BotCommand("leave", "🚪 Disconnect from Active Hub")
+            BotCommand("menu", "Show the menu"),
+            BotCommand("close", "Hide the menu"),
+            BotCommand("start", "Start"),
+            BotCommand("queue", "What's playing and what's next"),
+            BotCommand("devices", "Your Hubs"),
+            BotCommand("leave", "Leave the active Hub")
         ]
         await application.bot.set_my_commands(commands)
         logger.info("✅ Telegram Bot Commands registered successfully.")

@@ -10,6 +10,7 @@ import sqlite3
 import random
 import time
 import re
+import html
 import threading
 from huey import SqliteHuey, crontab
 from mutagen.mp3 import MP3
@@ -36,6 +37,8 @@ huey = SqliteHuey(
 
 # 2. Services
 yt_service = YouTubeService()
+
+SONG_FAILED_TEXT = "😕 I couldn't get this song. Try again in a minute, or send another link to it."
 
 def _mark_campaign_track_failed(video_id, message):
     """Mark a campaign row failed without erasing a permanent bot-miss mark."""
@@ -165,7 +168,7 @@ def generate_progress_bar(current, total, length=12):
     percent = current / total
     filled_length = int(length * percent)
     bar = '█' * filled_length + '░' * (length - filled_length)
-    return f"`[{bar}]` {int(percent * 100)}%"
+    return f"<code>[{bar}]</code> {int(percent * 100)}%"
 
 async def upgrade_track_metadata_if_needed(local_bot, track_dict, title, artist, duration=None, cover_url=None):
     """
@@ -786,7 +789,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                                                 leech_track_data,
                                                 final_title,
                                                 final_artist,
-                                                f"🎵 *{final_title}* - {final_artist}\n⚡️ _Lyraz Cloud Vault_",
+                                                f"🎧 *{final_title}*\n👤 {final_artist}",
                                             )
                                             await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
                                     except Exception as send_err:
@@ -820,7 +823,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
 
                 if message_id and not is_batch:
                     try:
-                        await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="❌ Failed to download audio.")
+                        await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=SONG_FAILED_TEXT)
                     except Exception: pass
                 return False
 
@@ -865,7 +868,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                 _mark_campaign_track_failed(video_id, 'Telegram archive failed')
 
                 if message_id and not is_batch:
-                    await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="❌ Failed to archive track.")
+                    await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=SONG_FAILED_TEXT)
                 return False
 
             actual_bitrate = int(quality) if quality else int(Config.AUDIO_QUALITY if hasattr(Config, 'AUDIO_QUALITY') else 192)
@@ -966,7 +969,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
         
         # ۶. ارسال فایل صوتی به چت درخواست‌کننده با قابلیت خودترمیمی (در صورت وجود کاربر)
         hub_link = f"[{d_name}]({hub_url})" if session_token else ""
-        user_caption = f"🎧 *{final_title}*\n👤 {final_artist}" + (f"\n📡 Added to: {hub_link}" if session_token else "")
+        user_caption = f"🎧 *{final_title}*\n👤 {final_artist}" + (f"\n📺 Added to {hub_link}" if session_token else "")
         if not is_batch and chat_id:
             try:
                 # نمایش وضعیت زنده تلگرام برای کاربر (Uploading Audio Status)
@@ -1071,6 +1074,7 @@ def download_playlist_batch(tracks, playlist_name, cover_url, user_id, user_firs
 async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_first_name, session_token, chat_id, message_id, quality):
     local_bot = get_bot_instance()
     total = len(tracks)
+    safe_playlist = html.escape(playlist_name or "Playlist")
     success_count = 0
     failed_count = 0
     processed_count = 0
@@ -1165,7 +1169,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
             })
 
         hub_link = f"[{d_name}]({hub_url})" if hub_url else ""
-        user_caption = f"🎧 *{title}*\n👤 {artist}" + (f"\n📡 Added to: {hub_link}" if hub_link else "")
+        user_caption = f"🎧 *{title}*\n👤 {artist}" + (f"\n📺 Added to {hub_link}" if hub_link else "")
         await delivery_queue.put((cached, title, artist, user_caption, reply_markup))
         if cached.get('file_id'):
             asyncio.create_task(process_auto_broadcast(local_bot, cached['file_id'], title, artist, user_first_name))
@@ -1213,8 +1217,8 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
             last_edit_time = now
             try:
                 progress = generate_progress_bar(processed_count, total)
-                status_text = f"🗂 *{playlist_name}*\n\n{progress}\n📥 Processing: _{current_title[:25]}_\n✅ Done: {success_count} | ❌ Fail: {failed_count}"
-                await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=status_text, parse_mode=ParseMode.MARKDOWN)
+                status_text = f"🗂 <b>{safe_playlist}</b>\n\n{progress}\n✅ {success_count} of {total} sent" + (f"\n😕 {failed_count} not found" if failed_count else "")
+                await local_bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=status_text, parse_mode=ParseMode.HTML)
             except Exception:
                 pass
 
@@ -1338,8 +1342,8 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                 await local_bot.send_photo(
                     chat_id=chat_id, 
                     photo=cover_url, 
-                    caption=f"💽 *{playlist_name}*\n_Preparing {total} tracks for download..._", 
-                    parse_mode=ParseMode.MARKDOWN
+                    caption=f"🗂 <b>{safe_playlist}</b>\n{total} songs", 
+                    parse_mode=ParseMode.HTML
                 )
             except Exception as e:
                 logger.warning(f"Could not send cover photo: {e}")
@@ -1361,18 +1365,20 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
             await local_bot.edit_message_text(
                 chat_id=chat_id, 
                 message_id=message_id, 
-                text=f"🗂 *{playlist_name}*\n\n{generate_progress_bar(total, total)}\n✅ Processing finished. See summary below.", 
-                parse_mode=ParseMode.MARKDOWN
+                text=f"🗂 <b>{safe_playlist}</b>\n\n{generate_progress_bar(total, total)}\n✅ Finished", 
+                parse_mode=ParseMode.HTML
             )
         except Exception as e:
             logger.error(f"Failed to update final progress bar: {e}")
 
         try:
-            final_text = f"🎉 *{playlist_name} Download Complete!*\n\n✅ Successfully added: {success_count}\n❌ Failed: {failed_count}"
+            final_text = f"🎉 <b>{safe_playlist}</b> is done: {success_count} of {total} songs sent."
+            if failed_count:
+                final_text += f"\n\n😕 I couldn't get {failed_count}. Try sending those by name."
             await local_bot.send_message(
                 chat_id=chat_id,
                 text=final_text,
-                parse_mode=ParseMode.MARKDOWN
+                parse_mode=ParseMode.HTML
             )
         except Exception as e:
             logger.error(f"Failed to send final completion message: {e}")
