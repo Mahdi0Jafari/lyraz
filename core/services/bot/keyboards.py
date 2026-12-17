@@ -1,7 +1,8 @@
 # core/services/bot/keyboards.py
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
+from telegram import InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
 from core.config import Config
+from .buttons import button, menu_button, PRIMARY, SUCCESS, DANGER
 from .texts import t
 
 def get_main_menu_keyboard():
@@ -11,10 +12,10 @@ def get_main_menu_keyboard():
     is_persistent=False allows users to minimize/collapse the keyboard and exit via Back button.
     """
     keyboard = [
-        [KeyboardButton("🔍 Search Music"), KeyboardButton("📥 Download Link")],
-        [KeyboardButton("🎛 Remote Control"), KeyboardButton("📋 Queue")],
-        [KeyboardButton("📺 My Hubs"), KeyboardButton("📖 Setup Guide")],
-        [KeyboardButton("🎁 Invite Friends")]
+        [menu_button("🔍 Search Music", PRIMARY), menu_button("📥 Download Link")],
+        [menu_button("🎛 Remote Control"), menu_button("📋 Queue")],
+        [menu_button("📺 My Hubs"), menu_button("📖 Setup Guide")],
+        [menu_button("🎁 Invite Friends")]
     ]
     return ReplyKeyboardMarkup(
         keyboard,
@@ -33,15 +34,15 @@ def get_onboarding_keyboard(session_token=None, is_admin=True):
     if not session_token:
         # Scenario 1: Not Connected — first action is search/download, not Hub marketing
         buttons.append([
-            InlineKeyboardButton("🔍 Search", switch_inline_query_current_chat="")
+            button("🔍 Search", PRIMARY, switch_inline_query_current_chat="")
         ])
         buttons.append([
-            InlineKeyboardButton("🌐 Web Player", url=base_url)
+            button("🌐 Web Player", url=base_url)
         ])
     else:
         # Scenario 2: Connected -> Provide links based on Admin/Guest role
         buttons.append([
-            InlineKeyboardButton("🔍 Search", switch_inline_query_current_chat=""),
+            button("🔍 Search", PRIMARY, switch_inline_query_current_chat=""),
         ])
         
         live_url = f"{base_url}/live/{session_token}"
@@ -51,22 +52,22 @@ def get_onboarding_keyboard(session_token=None, is_admin=True):
             # Smart rendering for Remote Control based on HTTPS protocol requirement for WebApps
             if remote_url.startswith('https'):
                 buttons.append([
-                    InlineKeyboardButton("🎛 Remote Control", web_app=WebAppInfo(url=remote_url)),
-                    InlineKeyboardButton("🎧 Live Player", url=live_url)
+                    button("🎛 Remote Control", web_app=WebAppInfo(url=remote_url)),
+                    button("🎧 Live Player", url=live_url)
                 ])
             else:
                 buttons.append([
-                    InlineKeyboardButton("🎛 Remote Control", url=remote_url),
-                    InlineKeyboardButton("🎧 Live Player", url=live_url)
+                    button("🎛 Remote Control", url=remote_url),
+                    button("🎧 Live Player", url=live_url)
                 ])
                 
             buttons.append([
-                InlineKeyboardButton("⚙️ Settings", callback_data=f"manage_{session_token}")
+                button("⚙️ Settings", callback_data=f"manage_{session_token}")
             ])
         else:
             # Guest Scenario: Only allowed to view the player, not control it remotely
             buttons.append([
-                InlineKeyboardButton("🎧 Open Live Player", url=live_url)
+                button("🎧 Open Live Player", url=live_url)
             ])
         
     return InlineKeyboardMarkup(buttons)
@@ -81,38 +82,32 @@ def get_smart_buttons(token, is_current, is_admin=True):
     live_url = f"{base_url}/live/{token}"
     
     buttons = []
-    
-    # Row 1: Shareable Live Link (Consumer) - Everyone gets this
-    buttons.append([InlineKeyboardButton("🔗 Open / Share Live Player", url=live_url)])
+
+    if not is_current:
+        # The only thing to do with an inactive Hub is switch to it
+        label = "🎯 Activate" if is_admin else "🎯 Switch to this Hub"
+        buttons.append([button(label, SUCCESS, callback_data=f"select_{token}")])
 
     if is_admin:
-        # Row 2: Remote Access (Producer) - Admins Only
-        if remote_url.startswith('https'):
-            buttons.append([InlineKeyboardButton("🎛 Open Remote UI", web_app=WebAppInfo(url=remote_url))])
-        else:
-            buttons.append([InlineKeyboardButton("🎛 Open Remote UI", url=remote_url)])
-            
-        # Row 3: Select / Active Indicator, Rename, & Leave
-        row3 = []
-        if is_current:
-            row3.append(InlineKeyboardButton("✅ Active Hub", callback_data="noop"))
-            row3.append(InlineKeyboardButton("🚪 Leave", callback_data=f"leave_{token}"))
-        else:
-            row3.append(InlineKeyboardButton("🎯 Activate", callback_data=f"select_{token}"))
-        
-        row3.append(InlineKeyboardButton("✏️ Rename", callback_data=f"rename_{token}"))
-        buttons.append(row3)
-        
+        # Remote Access (Producer) - Admins Only
+        remote_args = {"web_app": WebAppInfo(url=remote_url)} if remote_url.startswith('https') else {"url": remote_url}
+        buttons.append([button("🎛 Open Remote UI", PRIMARY if is_current else None, **remote_args)])
+        buttons.append([button("🔗 Open / Share Live Player", url=live_url)])
     else:
-        # Guest View: Can only set it as their active routing destination or leave
-        if is_current:
-            buttons.append([
-                InlineKeyboardButton("✅ Active Hub (Guest)", callback_data="noop"),
-                InlineKeyboardButton("🚪 Leave", callback_data=f"leave_{token}")
-            ])
-        else:
-            buttons.append([InlineKeyboardButton("🎯 Switch to this Hub", callback_data=f"select_{token}")])
-        
+        buttons.append([button("🔗 Open / Share Live Player", PRIMARY if is_current else None, url=live_url)])
+
+    status_row = []
+    if is_current:
+        status_row.append(button("✅ Active Hub" if is_admin else "✅ Active Hub (Guest)", callback_data="noop"))
+    if is_admin:
+        status_row.append(button("✏️ Rename", callback_data=f"rename_{token}"))
+    if status_row:
+        buttons.append(status_row)
+
+    # Leaving sits alone at the bottom, away from the everyday buttons
+    if is_current:
+        buttons.append([button("🚪 Leave Hub", DANGER, callback_data=f"leave_{token}")])
+
     return InlineKeyboardMarkup(buttons)
 
 def get_search_buttons():
@@ -120,65 +115,54 @@ def get_search_buttons():
     Shown after a download/interaction to prompt further seamless searches.
     """
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔎 Search Another Song", switch_inline_query_current_chat="")
+        button("🔎 Search Another Song", switch_inline_query_current_chat="")
     ]])
 
 def get_queue_keyboard(token, is_admin=True, total_items=0, has_active=True, is_playing=True):
     """
     Interactive inline buttons for queue management directly within Telegram.
-    Features direct Play/Pause Master Control, Skip, Clear, and Hub Leaving.
+    Top to bottom: playback / search, opening the player, then the red buttons on their own row.
     """
     buttons = []
-    
-    if has_active:
-        if is_admin:
-            toggle_label = "⏸ Pause" if is_playing else "▶️ Play"
-            row1 = [
-                InlineKeyboardButton(toggle_label, callback_data=f"q_toggle_{token}"),
-                InlineKeyboardButton("⏭ Skip", callback_data=f"q_skip_{token}"),
-                InlineKeyboardButton("🔄 Refresh", callback_data=f"q_refresh_{token}")
-            ]
-            buttons.append(row1)
-            buttons.append([InlineKeyboardButton("🗑 Clear Queue", callback_data=f"q_clear_{token}")])
+    refresh_btn = button("🔄 Refresh", callback_data=f"q_refresh_{token}")
+    controls_playback = has_active and is_admin
+
+    if controls_playback:
+        if is_playing:
+            toggle_btn = button("⏸ Pause", callback_data=f"q_toggle_{token}")
         else:
-            row1 = [
-                InlineKeyboardButton("🔍 Search Music", switch_inline_query_current_chat=""),
-                InlineKeyboardButton("🔄 Refresh", callback_data=f"q_refresh_{token}")
-            ]
-            buttons.append(row1)
+            toggle_btn = button("▶️ Play", SUCCESS, callback_data=f"q_toggle_{token}")
+        buttons.append([toggle_btn, button("⏭ Skip", callback_data=f"q_skip_{token}"), refresh_btn])
     else:
-        # وقتی تمام آهنگ‌ها تمام شده یا صف خالی است
-        row1 = [
-            InlineKeyboardButton("🔍 Search Music", switch_inline_query_current_chat=""),
-            InlineKeyboardButton("🔄 Refresh", callback_data=f"q_refresh_{token}")
-        ]
-        buttons.append(row1)
-        if is_admin and total_items > 0:
-            buttons.append([InlineKeyboardButton("🗑 Clear History", callback_data=f"q_clear_{token}")])
+        # Guests, or an empty / finished queue: adding a song is the next step
+        buttons.append([button("🔍 Search Music", PRIMARY, switch_inline_query_current_chat=""), refresh_btn])
 
     base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
-    remote_url = f"{base_url}/remote/{token}"
-    if is_admin:
-        if remote_url.startswith('https://'):
-            buttons.append([
-                InlineKeyboardButton("🎛 Open Full Remote (WebApp)", web_app=WebAppInfo(url=remote_url)),
-                InlineKeyboardButton("🚪 Leave Hub", callback_data=f"leave_{token}")
-            ])
-        elif remote_url.startswith('http://') and not any(h in remote_url for h in ['localhost', '127.0.0.1']):
-            buttons.append([
-                InlineKeyboardButton("🎛 Open Full Remote", url=remote_url),
-                InlineKeyboardButton("🚪 Leave Hub", callback_data=f"leave_{token}")
-            ])
-        else:
-            buttons.append([InlineKeyboardButton("🚪 Leave Hub", callback_data=f"leave_{token}")])
-    else:
-        live_url = f"{base_url}/live/{token}"
-        row_extra = [InlineKeyboardButton("🚪 Leave Hub", callback_data=f"leave_{token}")]
-        if live_url.startswith('https://') or (live_url.startswith('http://') and not any(h in live_url for h in ['localhost', '127.0.0.1'])):
-            row_extra.insert(0, InlineKeyboardButton("🎧 Open Live Player", url=live_url))
-        buttons.append(row_extra)
+    is_https = base_url.startswith('https://')
+    # Telegram rejects localhost links, so local dev simply has no player button
+    is_public = is_https or (base_url.startswith('http://') and not any(h in base_url for h in ['localhost', '127.0.0.1']))
+    if is_public and is_admin:
+        remote_url = f"{base_url}/remote/{token}"
+        remote_args = {"web_app": WebAppInfo(url=remote_url)} if is_https else {"url": remote_url}
+        buttons.append([button("🎛 Open Full Remote", PRIMARY if controls_playback else None, **remote_args)])
+    elif is_public:
+        buttons.append([button("🎧 Open Live Player", url=f"{base_url}/live/{token}")])
+
+    danger_row = []
+    if is_admin and (has_active or total_items > 0):
+        clear_label = "🗑 Clear Queue" if has_active else "🗑 Clear History"
+        danger_row.append(button(clear_label, DANGER, callback_data=f"q_clear_{token}"))
+    danger_row.append(button("🚪 Leave Hub", DANGER, callback_data=f"leave_{token}"))
+    buttons.append(danger_row)
 
     return InlineKeyboardMarkup(buttons)
+
+def get_clear_confirm_keyboard(user, token):
+    """Clearing can't be undone, so it takes a second tap. "No" just re-renders the queue."""
+    return InlineKeyboardMarkup([
+        [button(t(user, "btn_clear_no"), callback_data=f"q_refresh_{token}")],
+        [button(t(user, "btn_clear_yes"), DANGER, callback_data=f"q_clearyes_{token}")]
+    ])
 
 def build_search_keyboard(results, query, user, has_hub, page=0, page_size=4):
     """
@@ -203,17 +187,17 @@ def build_search_keyboard(results, query, user, has_hub, page=0, page_size=4):
         s_artist = s_artist[:18]
 
         btn_text = f"📥 {i}. {s_title} — {s_artist}"
-        buttons.append([InlineKeyboardButton(btn_text, callback_data=f"dl_{vid}")])
+        buttons.append([button(btn_text, callback_data=f"dl_{vid}")])
 
     nav_row = []
     if page > 0:
-        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"sp_{page - 1}"))
-    nav_row.append(InlineKeyboardButton(f"📄 {page + 1} / {total_pages}", callback_data="noop"))
+        nav_row.append(button("⬅️ Prev", callback_data=f"sp_{page - 1}"))
+    nav_row.append(button(f"📄 {page + 1} / {total_pages}", callback_data="noop"))
     if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"sp_{page + 1}"))
+        nav_row.append(button("Next ➡️", callback_data=f"sp_{page + 1}"))
 
     buttons.append(nav_row)
-    buttons.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_search")])
+    buttons.append([button("❌ Cancel", callback_data="cancel_search")])
 
     msg_text = t(
         user, "search_results",

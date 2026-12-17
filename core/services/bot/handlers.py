@@ -24,8 +24,9 @@ from .database import (
 )
 from .keyboards import (
     get_main_menu_keyboard, get_smart_buttons, get_onboarding_keyboard,
-    get_queue_keyboard, build_search_keyboard
+    get_queue_keyboard, build_search_keyboard, get_clear_confirm_keyboard
 )
+from .buttons import button, PRIMARY, SUCCESS
 from .texts import t, no_hub_prompt, site_button, search_button, my_hubs_button
 from .logic import (
     process_track_and_queue, 
@@ -73,7 +74,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 t(user, "bad_hub_link"),
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[site_button(user)]])
+                reply_markup=InlineKeyboardMarkup([[site_button(user, PRIMARY)]])
             )
             return
 
@@ -86,9 +87,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         remote_btn = InlineKeyboardButton("🎛 Remote Control", web_app=WebAppInfo(url=remote_url)) if remote_url.startswith('https') else InlineKeyboardButton("🎛 Remote Control", url=remote_url)
         buttons = [
+            [button("🔍 Search & Play Music", PRIMARY, switch_inline_query_current_chat="")],
             [InlineKeyboardButton("▶️ Open Web Player", url=live_url), remote_btn],
-            [InlineKeyboardButton("✏️ Rename Hub", callback_data=f"rename_{token}")],
-            [InlineKeyboardButton("🔍 Search & Play Music", switch_inline_query_current_chat="")]
+            [InlineKeyboardButton("✏️ Rename Hub", callback_data=f"rename_{token}")]
         ]
 
         hub_role = "👑 *Admin*" if is_new_admin else "👤 *Connected*"
@@ -260,8 +261,8 @@ async def check_quota_and_channel_membership(update: Update, context: ContextTyp
         )
 
         buttons = [
-            [InlineKeyboardButton("🦊 Join Lyraz Music", url=channel_url)],
-            [InlineKeyboardButton("🔄 Verify Membership", callback_data="verify_channel_membership")]
+            [button("🦊 Join Lyraz Music", PRIMARY, url=channel_url)],
+            [button("✅ Verify Membership", SUCCESS, callback_data="verify_channel_membership")]
         ]
 
         if update.message:
@@ -391,7 +392,7 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     if pl_match:
         playlist_id = pl_match.group(1)
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🗂 Download Full Playlist", callback_data=f"dl_yt_pl:{playlist_id}")]
+            [button("🗂 Download Full Playlist", PRIMARY, callback_data=f"dl_yt_pl:{playlist_id}")]
         ])
         await update.message.reply_text(
             f"💡 *This track is part of a playlist!*\nTap below to download all tracks from this playlist:",
@@ -745,7 +746,7 @@ async def show_referral_info(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
     
     buttons = [
-        [InlineKeyboardButton("🚀 Share with Friends", url=share_url)],
+        [button("🚀 Share with Friends", PRIMARY, url=share_url)],
         [InlineKeyboardButton("🌐 Open Web Player", url=Config.BASE_URL or "https://lyraz.ir")]
     ]
     
@@ -925,7 +926,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             t(user, "guide"),
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[site_button(user)], [search_button(user)]]),
+            reply_markup=InlineKeyboardMarkup([[site_button(user, PRIMARY)], [search_button(user)]]),
             disable_web_page_preview=True
         )
         return
@@ -933,7 +934,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text in ["🔍 Search Music", "🔍 Search"]:
         await update.message.reply_text(
             t(user, "search_help"),
-            reply_markup=InlineKeyboardMarkup([[search_button(user)]])
+            reply_markup=InlineKeyboardMarkup([[search_button(user, PRIMARY)]])
         )
         return
         
@@ -952,7 +953,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
         remote_url = f"{base_url}/remote/{token}"
-        remote_btn = InlineKeyboardButton("📱 Open Remote Control", web_app=WebAppInfo(url=remote_url)) if remote_url.startswith('https') else InlineKeyboardButton("📱 Open Remote Control", url=remote_url)
+        remote_args = {"web_app": WebAppInfo(url=remote_url)} if remote_url.startswith('https') else {"url": remote_url}
+        remote_btn = button("📱 Open Remote Control", PRIMARY, **remote_args)
         await update.message.reply_text(
             "🎛 *Hub Mobile Remote Control*\n\n"
             "Tap below to manage playback, volume, and the playlist queue from your phone:",
@@ -1086,10 +1088,31 @@ async def list_devices(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         await update.effective_message.reply_text(label, reply_markup=get_smart_buttons(token, is_cur, is_admin=is_admin))
 
+async def show_queue_in_place(query, user_id, token):
+    """Re-render the queue inside the message whose button was tapped"""
+    q_text, q_markup = await render_queue_info(user_id, token)
+    try:
+        await query.edit_message_text(q_text, parse_mode=ParseMode.HTML, reply_markup=q_markup)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return  # Nothing changed; the plain-text retry below would only strip the formatting
+        plain = re.sub(r'<[^>]+>', '', q_text)
+        try:
+            await query.edit_message_text(plain, reply_markup=q_markup)
+        except Exception: pass
+
+# These answer the tap themselves with a toast or alert. Telegram only shows the first
+# answer to a tap, so answering them early would hide that message.
+SELF_ANSWERING_CALLBACKS = (
+    "verify_channel_membership", "dl_yt_pl:", "noop", "sp_", "q_skip_", "q_refresh_",
+    "q_clearyes_", "q_toggle_", "leave_", "open_my_hubs"
+)
+
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data
+    if not data.startswith(SELF_ANSWERING_CALLBACKS):
+        await query.answer()
     user = query.from_user
     
     def process_callback_db(target_token, is_select=False):
@@ -1241,29 +1264,25 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'session_token': target_token
         })
         await query.answer("⏭ Skipped to next track!")
-        q_text, q_markup = await render_queue_info(user.id, target_token)
-        try:
-            await query.edit_message_text(q_text, parse_mode=ParseMode.HTML, reply_markup=q_markup)
-        except Exception:
-            plain = re.sub(r'<[^>]+>', '', q_text)
-            try:
-                await query.edit_message_text(plain, reply_markup=q_markup)
-            except Exception: pass
+        await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("q_refresh_"):
         target_token = data.replace("q_refresh_", "")
         await query.answer("🔄 Queue refreshed!")
-        q_text, q_markup = await render_queue_info(user.id, target_token)
-        try:
-            await query.edit_message_text(q_text, parse_mode=ParseMode.HTML, reply_markup=q_markup)
-        except Exception:
-            plain = re.sub(r'<[^>]+>', '', q_text)
-            try:
-                await query.edit_message_text(plain, reply_markup=q_markup)
-            except Exception: pass
+        await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("q_clear_"):
         target_token = data.replace("q_clear_", "")
+        hub = await asyncio.to_thread(get_session_info, target_token)
+        d_name = (hub['device_name'] if hub else None) or f"Hub-{target_token[:4]}"
+        await query.edit_message_text(
+            t(user, "clear_confirm", name=html.escape(d_name)),
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_clear_confirm_keyboard(user, target_token)
+        )
+
+    elif data.startswith("q_clearyes_"):
+        target_token = data.replace("q_clearyes_", "")
         def do_clear_db():
             internal_uid = get_user_id(user.id)
             session = get_session_info(target_token)
@@ -1291,15 +1310,8 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'action': 'clear_queue',
             'session_token': target_token
         })
-        await query.answer("🗑 Queue cleared!", show_alert=True)
-        q_text, q_markup = await render_queue_info(user.id, target_token)
-        try:
-            await query.edit_message_text(q_text, parse_mode=ParseMode.HTML, reply_markup=q_markup)
-        except Exception:
-            plain = re.sub(r'<[^>]+>', '', q_text)
-            try:
-                await query.edit_message_text(plain, reply_markup=q_markup)
-            except Exception: pass
+        await query.answer("🗑 Queue cleared!")
+        await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("q_toggle_"):
         target_token = data.replace("q_toggle_", "")
@@ -1336,21 +1348,14 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         })
         msg_toast = "⏸ Playback Paused" if new_status == 'paused' else "▶️ Playback Resumed"
         await query.answer(msg_toast)
-        q_text, q_markup = await render_queue_info(user.id, target_token)
-        try:
-            await query.edit_message_text(q_text, parse_mode=ParseMode.HTML, reply_markup=q_markup)
-        except Exception:
-            plain = re.sub(r'<[^>]+>', '', q_text)
-            try:
-                await query.edit_message_text(plain, reply_markup=q_markup)
-            except Exception: pass
+        await show_queue_in_place(query, user.id, target_token)
 
     elif data.startswith("leave_"):
         target_token = data.replace("leave_", "")
         left = await asyncio.to_thread(get_session_info, target_token)
         d_name = (left['device_name'] if left else None) or f"Hub-{target_token[:4]}"
         await asyncio.to_thread(leave_user_session, user.id)
-        await query.answer("🚪 Disconnected from Hub.", show_alert=True)
+        await query.answer("🚪 Disconnected from Hub.")
         try:
             await query.edit_message_text(
                 t(user, "left_hub", name=html.escape(d_name)),

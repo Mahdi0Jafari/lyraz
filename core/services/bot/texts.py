@@ -3,9 +3,10 @@
 
 from urllib.parse import urlparse
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
 
 from core.config import Config
+from .buttons import button, PRIMARY
 
 DEFAULT_SITE = "https://lyraz.ir"
 
@@ -59,6 +60,18 @@ TEXTS = {
     "btn_site": {"fa": "🌐 باز کردن {site}", "en": "🌐 Open {site}"},
     "btn_search": {"fa": "🔍 جستجوی آهنگ", "en": "🔍 Search for a song"},
     "btn_my_hubs": {"fa": "📺 My Hubs", "en": "📺 My Hubs"},
+    "clear_confirm": {
+        "fa": (
+            "🗑 <b>صف پاک بشه؟</b>\n\n"
+            "همه‌ی آهنگ‌های صف <b>{name}</b> و لیست پخش‌شده‌ها حذف می‌شن و برنمی‌گردن."
+        ),
+        "en": (
+            "🗑 <b>Clear the queue?</b>\n\n"
+            "Every song in the <b>{name}</b> queue, including recently played, will be removed. This can't be undone."
+        ),
+    },
+    "btn_clear_yes": {"fa": "🗑 آره، صف رو پاک کن", "en": "🗑 Yes, clear the queue"},
+    "btn_clear_no": {"fa": "↩️ نه، بمونه", "en": "↩️ No, keep it"},
     "guide": {
         "fa": (
             "📖 <b>راهنمای لایراز</b>\n\n"
@@ -158,20 +171,20 @@ def t(user, key, **values):
     return TEXTS[key][get_lang(user)].format(site=urlparse(site).netloc, **values)
 
 
-def site_button(user):
-    return InlineKeyboardButton(t(user, "btn_site"), url=site_url())
+def site_button(user, style=None):
+    return button(t(user, "btn_site"), style, url=site_url())
 
 
-def search_button(user):
-    return InlineKeyboardButton(t(user, "btn_search"), switch_inline_query_current_chat="")
+def search_button(user, style=None):
+    return button(t(user, "btn_search"), style, switch_inline_query_current_chat="")
 
 
-def my_hubs_button(user):
-    return InlineKeyboardButton(t(user, "btn_my_hubs"), callback_data="open_my_hubs")
+def my_hubs_button(user, style=None):
+    return button(t(user, "btn_my_hubs"), style, callback_data="open_my_hubs")
 
 
 def no_hub_prompt(user, owns_hubs=False):
     """(text, keyboard) for anyone who opens a Hub feature without an active Hub."""
     if owns_hubs:
-        return t(user, "hub_not_selected"), InlineKeyboardMarkup([[my_hubs_button(user)], [search_button(user)]])
-    return t(user, "no_hub"), InlineKeyboardMarkup([[site_button(user)], [search_button(user)]])
+        return t(user, "hub_not_selected"), InlineKeyboardMarkup([[my_hubs_button(user, PRIMARY)], [search_button(user)]])
+    return t(user, "no_hub"), InlineKeyboardMarkup([[site_button(user, PRIMARY)], [search_button(user)]])
