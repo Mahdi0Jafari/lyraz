@@ -1,4 +1,8 @@
-"""Read-only: is every song of the storage channel in the database?  python scripts/vault_check.py"""
+"""Read-only: is every song of the storage channel in the database?
+
+  python scripts/vault_check.py          whole channel, takes hours (Telegram's limit)
+  python scripts/vault_check.py 60000    sample of 600 messages from that id on
+"""
 import asyncio
 import os
 import sqlite3
@@ -13,6 +17,7 @@ from core.services import vault_sync
 
 async def main():
     began = time.time()
+    first = int(sys.argv[1]) if len(sys.argv) > 1 else None
     with sqlite3.connect(f"file:{Config.DATABASE_URI}?mode=ro", uri=True) as conn:
         known = dict(conn.execute("SELECT storage_message_id, file_unique_id FROM tracks WHERE storage_message_id IS NOT NULL"))
     client = await vault_sync.connect()
@@ -20,12 +25,14 @@ async def main():
         return print("No Telegram API id in settings.")
     seen, missing, same_id, sample = 0, 0, 0, None
     try:
-        async for _, songs in vault_sync.read_channel(client, Config.MIN_STORAGE_MESSAGE_ID):
+        async for next_id, songs in vault_sync.read_channel(client, first or Config.MIN_STORAGE_MESSAGE_ID):
             for song in songs:
                 seen += 1
                 sample = song
                 missing += song[9] not in known
                 same_id += known.get(song[9]) == song[0]
+            if first and next_id >= first + 600:
+                break
     finally:
         await client.disconnect()
     print(f"channel songs={seen} db songs={len(known)} not in db={missing} same file id={same_id} seconds={time.time() - began:.0f}")

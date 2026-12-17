@@ -2,6 +2,9 @@
 
 Messages are read by id, 200 per request, as the bot itself. Nothing is
 forwarded or posted, so a channel of any size is read completely.
+
+Telegram soon allows only one request per 30 seconds: about 24,000 messages an
+hour. A full read runs in the background and continues after a restart.
 """
 import logging
 import re
@@ -82,11 +85,11 @@ async def connect():
     return client
 
 
-async def read_channel(client, first_id):
+async def read_channel(client, first_id, end_after_empty=END_AFTER_EMPTY):
     """Yield (next_id, songs) batch by batch up to the newest message."""
     channel = await client.get_input_entity(int(Config.STORAGE_CHANNEL_ID))
     empty, start = 0, first_id
-    while empty < END_AFTER_EMPTY:
+    while empty < end_after_empty:
         found = [m for m in await client.get_messages(channel, ids=list(range(start, start + BATCH))) if m]
         start += BATCH
         empty = 0 if found else empty + 1
@@ -132,7 +135,7 @@ async def sync(full=False):
         first_id, full = _first_id(full)
         logger.info(f"🔄 Vault sync from message {first_id} (full={full})")
         total = 0
-        async for next_id, songs in read_channel(client, first_id):
+        async for next_id, songs in read_channel(client, first_id, END_AFTER_EMPTY if full else 3):
             total += _save(songs, next_id, full)
         with _db() as conn:
             conn.execute("DELETE FROM vault_scan")
