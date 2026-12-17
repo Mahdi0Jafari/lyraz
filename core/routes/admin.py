@@ -1110,22 +1110,6 @@ def toggle_autopilot_api():
     
     return jsonify({'status': 'success', 'enabled': bool(enabled)})
 
-@admin_bp.route('/api/admin/spotify_radar/update_target_goal', methods=['POST'])
-def update_target_goal_api():
-    """تغییر داینامیک تعداد آهنگ‌های هدف گنجینه طلایی توسط ادمین"""
-    if not is_admin(): return jsonify({'status': 'error'}), 403
-    data = request.json or {}
-    goal = int(data.get('target_goal', 25000))
-    if goal < 100: goal = 100
-    
-    db = get_db()
-    db.execute("UPDATE settings SET autopilot_target_goal = ? WHERE id = 1", (goal,))
-    db.commit()
-    
-    from core.services.catalog_autopilot import catalog_autopilot
-    metrics = catalog_autopilot.get_vault_metrics()
-    return jsonify({'status': 'success', 'metrics': metrics})
-
 @admin_bp.route('/api/admin/spotify_radar/categories', methods=['GET'])
 def get_radar_categories_api():
     """لیست تمام دسته‌بندی‌های فعال رادار اسپاتیفای"""

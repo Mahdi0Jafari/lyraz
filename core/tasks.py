@@ -19,6 +19,7 @@ from telegram.constants import ParseMode
 from telegram.request import HTTPXRequest
 
 from core.config import Config
+from core.services import request_log
 from core.services.youtube import YouTubeService
 from core.services.bot.database import bot_db_exec, get_user_id
 from core.services.metadata import metadata_service
@@ -650,6 +651,7 @@ def _run_coro_cleanly(coro):
 def download_and_process_track(video_id, title, artist, user_id, user_first_name, session_token, chat_id, message_id, quality=None, cover_url=None, duration=None, log_id=None, target_channel_id=None, priority=None, spotify_url=None, **kwargs):
     """ورکر تسک برای دانلود و پردازش یک آهنگ (Non-blocking)"""
     logger.info(f"🚀 Task Started: {title} ({video_id})")
+    request_log.resume(kwargs.get('request_id'))
     _run_coro_cleanly(
         _async_logic(video_id, title, artist, user_id, user_first_name, session_token, chat_id, message_id, quality, cover_url=cover_url, duration=duration, log_id=log_id, target_channel_id=target_channel_id, spotify_url=spotify_url)
     )
@@ -754,49 +756,60 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                 leech_media_url = f"https://www.youtube.com/watch?v={video_id}"
                 leech_youtube_id = video_id
 
-            if leech_media_url:
+            async def fetch_from_bots(media_url, media_youtube_id=None):
+                """Ask the Telegram bots. Returns this task's final result, or None to try the next source."""
                 try:
                     from core.services.telegram_leech_service import telegram_leech_service
-                    if telegram_leech_service.leech_already_exhausted(leech_media_url):
-                        logger.info(f"[Leech Priority] Bots already returned no audio for '{final_title}'. Skipping to yt-dlp.")
-                    else:
-                        settings = telegram_leech_service._get_db_settings()
-                        if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
-                            logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' via Telegram userbot ({leech_media_url})...")
-                            leech_ok, leech_track_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
-                                leech_media_url,
-                                target_channel_id=target_channel_id,
-                                title=final_title,
-                                artist=final_artist,
-                                youtube_id=leech_youtube_id,
-                            )
-                            if leech_ok:
-                                logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'! Bypassing yt-dlp completely.")
-                                if log_id:
-                                    try:
-                                        with sqlite3.connect(Config.DATABASE_URI) as conn:
-                                            conn.execute("UPDATE ingestion_logs SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?", (log_id,))
-                                            conn.commit()
-                                    except Exception:
-                                        pass
-
-                                if message_id and not is_batch and chat_id:
-                                    try:
-                                        if leech_track_data.get('file_id'):
-                                            await deliver_audio_safe(
-                                                local_bot,
-                                                chat_id,
-                                                leech_track_data,
-                                                final_title,
-                                                final_artist,
-                                                f"🎧 *{final_title}*\n👤 {final_artist}",
-                                            )
-                                            await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
-                                    except Exception as send_err:
-                                        logger.warning(f"Failed to forward leeched track to user: {send_err}")
-                                return True
+                    if telegram_leech_service.leech_already_exhausted(media_url):
+                        logger.info(f"[Leech Priority] Bots already returned no audio for '{final_title}'. Skipping.")
+                        request_log.step("bots: skipped, missed before")
+                        return None
+                    settings = telegram_leech_service._get_db_settings()
+                    if not (settings.get('userbot_enabled') and settings.get('userbot_session_string')):
+                        return None
+                    logger.info(f"⚡️ [Leech Priority] Attempting cloud leech for '{final_title}' ({media_url})...")
+                    leech_ok, leech_track, leech_reason = await telegram_leech_service.ingest_and_register_track(
+                        media_url,
+                        target_channel_id=target_channel_id,
+                        title=final_title,
+                        artist=final_artist,
+                        youtube_id=media_youtube_id,
+                        duration=duration,
+                    )
+                    if not leech_ok:
+                        request_log.step(f"bots: {leech_track}")
+                        return None
                 except Exception as leech_err:
-                    logger.warning(f"Cloud leech attempt skipped/failed: {leech_err}, falling back to yt-dlp pipeline.")
+                    logger.warning(f"Cloud leech attempt skipped/failed: {leech_err}, trying the next source.")
+                    request_log.step(f"bots error: {str(leech_err)[:100]}")
+                    return None
+
+                logger.info(f"✅ [Leech Priority] Cloud leech succeeded for '{final_title}'!")
+                request_log.finish("sent", leech_track)
+                if log_id:
+                    try:
+                        with sqlite3.connect(Config.DATABASE_URI) as conn:
+                            conn.execute("UPDATE ingestion_logs SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?", (log_id,))
+                            conn.commit()
+                    except Exception:
+                        pass
+
+                caption = f"🎧 *{final_title}*\n👤 {final_artist}"
+                if is_batch:
+                    # The batch counts and sends only tuples; a bare True was reported as "not found".
+                    return (leech_track, final_title, final_artist, caption, None)
+                if message_id and chat_id and leech_track.get('file_id'):
+                    try:
+                        await deliver_audio_safe(local_bot, chat_id, leech_track, final_title, final_artist, caption)
+                        await local_bot.delete_message(chat_id=chat_id, message_id=message_id)
+                    except Exception as send_err:
+                        logger.warning(f"Failed to forward leeched track to user: {send_err}")
+                return True
+
+            if leech_media_url:
+                fetched = await fetch_from_bots(leech_media_url, leech_youtube_id)
+                if fetched:
+                    return fetched
 
             # محاسبه هوشمند بیت‌ریت برای فایل‌های طولانی (بیش از ۲۰ دقیقه) تا حجم فایل زیر ۴۸ مگابایت تلگرام بماند
             effective_quality = quality
@@ -811,7 +824,20 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
             # ۳. دانلود از یوتیوب یا ساندکلاد و تزریق متادیتا با Mutagen
             path = await yt_service.download(video_id, quality=effective_quality, metadata=rich_metadata)
             
+            if not path and not spotify_url:
+                # Last source: the same song on Spotify opens the full bot pool.
+                from core.services.spotify_extractor import spotify_extractor
+                spotify_match = await asyncio.to_thread(
+                    spotify_extractor.find_track_url, final_title, final_artist, file_duration
+                )
+                request_log.step(f"spotify lookup: {spotify_match or 'none'}")
+                if spotify_match:
+                    fetched = await fetch_from_bots(spotify_match)
+                    if fetched:
+                        return fetched
+
             if not path:
+                request_log.finish("failed")
                 if log_id:
                     try:
                         with sqlite3.connect(Config.DATABASE_URI) as conn:
@@ -858,6 +884,8 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                 duration=file_duration
             )
             if not tg_audio:
+                request_log.step("telegram upload failed")
+                request_log.finish("failed")
                 if log_id:
                     try:
                         with sqlite3.connect(Config.DATABASE_URI) as conn:
@@ -1045,6 +1073,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
         except Exception as camp_err:
             logger.warning(f"Campaign status update error: {camp_err}")
 
+        request_log.finish("sent", track_meta)
         if not is_batch:
             return track_meta
         else:
@@ -1052,6 +1081,8 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
 
     except Exception as e:
         logger.error(f"Worker Task Failed: {e}")
+        request_log.step(f"error: {str(e)[:150]}")
+        request_log.finish("failed")
         return False
     finally:
         if path or video_id:
@@ -1233,6 +1264,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
 
         async with semaphore:
             await update_progress_safe(title)
+            request_log.start(user_id, f"playlist: {playlist_name}", title, artist, track_duration)
             try:
                 vid = track_info.get('videoId') or track_info.get('video_id')
                 sp_url = track_info.get('spotify_url')
@@ -1244,7 +1276,8 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                     spotify_id=sp_id,
                     youtube_id=vid,
                     title=title,
-                    artist=artist
+                    artist=artist,
+                    duration=track_duration
                 )
 
                 # ⚡️ Fast-Track 2: If NOT in vault, try Telegram Cloud Leech (bot pool)
@@ -1256,7 +1289,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                         settings = telegram_leech_service._get_db_settings()
                         if settings.get('userbot_enabled') and settings.get('userbot_session_string'):
                             logger.info(f"⚡️ [Batch Leech] Cloud leeching '{title}' via Telegram userbot ({sp_url})...")
-                            leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(sp_url, title=title, artist=artist)
+                            leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(sp_url, title=title, artist=artist, duration=track_duration)
                             if leech_ok and leech_data.get('file_id'):
                                 cached = leech_data
                             else:
@@ -1267,6 +1300,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                     if not vid:
                         vid = await asyncio.to_thread(yt_service.find_best_match, search_query, title, artist, track_duration)
                     if not vid:
+                        request_log.finish("failed")
                         async with state_lock:
                             failed_count += 1
                             processed_count += 1
@@ -1300,6 +1334,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                                 pass
                         asyncio.create_task(asyncio.to_thread(backfill_batch_lyrics))
 
+                    request_log.finish("sent", cached)
                     await ship_cached_track(cached, title, artist)
                     async with state_lock:
                         success_count += 1

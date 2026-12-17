@@ -11,6 +11,8 @@ import requests
 import yt_dlp
 from ytmusicapi import YTMusic
 from core.config import Config
+from core.services import request_log
+from core.services.matching import check as check_song, is_known
 
 # ایمپورت‌های مربوط به Mutagen برای تزریق متادیتا در سطح باینری
 from mutagen.mp3 import MP3
@@ -86,135 +88,116 @@ class YouTubeService:
 
         return []
 
-    @staticmethod
-    def clean_match_str(s):
-        if not s: return ''
-        s = str(s).lower()
-        s = re.sub(r'\(.*?\)|\[.*?\]', '', s)
-        s = re.sub(r'[^a-zA-Z0-9\u0600-\u06FF\s]', ' ', s)
-        return ' '.join(s.split())
-
-    @classmethod
-    def score_match(cls, target_title, target_artist, target_dur, cand_title, cand_artist, cand_dur):
-        t_clean = cls.clean_match_str(target_title)
-        c_clean = cls.clean_match_str(cand_title)
-        if not t_clean or not c_clean:
-            return 0
-
-        score = 0
-        t_words = [w for w in t_clean.split() if len(w) > 1]
-        c_words = [w for w in c_clean.split() if len(w) > 1]
-
-        # 1. تطابق عنوان ترک (Title Match)
-        if t_clean == c_clean:
-            score += 65
-        elif t_clean in c_clean:
-            score += 45
-        elif any(tw in c_words for tw in t_words):
-            matching_words = sum(1 for tw in t_words if tw in c_words)
-            score += int(40 * (matching_words / len(t_words)))
-        else:
-            return -100  # اگر عنوان به کلی بی‌ربط بود، رد صلاحیت قطعی
-
-        # 2. تطابق خواننده (Artist Match)
-        if target_artist:
-            art_clean = cls.clean_match_str(target_artist)
-            art_words = [w for w in art_clean.split() if len(w) > 2]
-            cand_art_full = f"{cand_title} {cand_artist or ''}".lower()
-            if art_words:
-                matches = sum(1 for aw in art_words if aw in cand_art_full)
-                if matches > 0:
-                    score += int(40 * (matches / len(art_words)))
-                else:
-                    score -= 60  # اگر نام هیچ‌یک از خواننده‌ها نبود
-
-        # 3. تطابق مدت زمان (Duration Match)
-        if target_dur and cand_dur:
-            diff = abs(target_dur - cand_dur)
-            if diff <= 3:
-                score += 40
-            elif diff <= 8:
-                score += 25
-            elif diff <= 16:
-                score += 10
-            elif diff > 35:
-                score -= 50
-
-        # 4. جریمه محتوای نامربوط (Reaction / Remix / Slowed / Covers)
-        for kw in ['reaction', 'remix', 'slowed', 'reverb', '1 hour', 'karaoke', 'bass boosted']:
-            if kw in cand_title.lower() and (not target_title or kw not in target_title.lower()):
-                score -= 70
-
-        return score
-
     def find_best_match(self, query, title=None, artist=None, duration=None):
         """
-        یافتن هوشمند دقیق‌ترین موزیک با امتیازدهی چندبعدی (عنوان + خواننده + مدت زمان).
-        از دانلود شدن ترک‌های اشتباه به جای ترک واقعی جلوگیری می‌کند.
+        Find the id of the requested song. Every candidate must pass the shared
+        song check, so a source with no real match hands over to the next one
+        instead of returning whatever came first.
         """
         search_query = query or f"{artist or ''} {title or ''}".strip()
-        candidates = []
+        if not is_known(title):
+            # Free-text search: there is nothing to compare against, trust the ranking.
+            results = self.search(search_query)
+            return results[0].get('videoId') if results else None
 
-        # ۱. ابتدا جستجو در پایگاه قطعات رسمی YTMusic
-        try:
-            res = self.yt.search(search_query, filter="songs", limit=12)
-            if res:
-                for r in res:
-                    c_title = r.get('title', '')
-                    c_arts = ', '.join([a.get('name', '') for a in r.get('artists', [])])
-                    c_dur = r.get('duration_seconds') or 0
-                    if not c_dur and r.get('duration'):
-                        try:
-                            parts = r['duration'].split(':')
-                            c_dur = int(parts[0]) * 60 + int(parts[1])
-                        except Exception:
-                            c_dur = 0
-                    vid = r.get('videoId')
-                    if vid and len(vid) == 11:
-                        s = self.score_match(title or query, artist, duration, c_title, c_arts, c_dur)
-                        candidates.append((s, vid, c_title, c_arts, c_dur, 'ytmusic'))
-        except Exception as e:
-            logger.debug(f"YTMusic search error in find_best_match: {e}")
-
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        # اگر تطابق با امتیاز بالای ۸۰ در قطعات رسمی پیدا شد
-        if candidates and candidates[0][0] >= 80:
-            logger.info(f"🎯 Exact YTMusic Match (Score: {candidates[0][0]}): {candidates[0][2]} [{candidates[0][1]}]")
-            return candidates[0][1]
-
-        # ۲. فیلتر کردن کدهای زباله و جستجوی پشتیبان در ساندکلاد با yt-dlp
-        try:
-            import yt_dlp
-            ydl_opts = {
-                'extract_flat': True,
-                'quiet': True,
-                'skip_download': True,
-                'no_warnings': True,
-                'socket_timeout': 5,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(f"scsearch6:{search_query}", download=False)
-                for e in info.get('entries', []):
-                    sc_id = e.get('id')
-                    c_title = e.get('title', '')
-                    c_arts = e.get('uploader', '')
-                    c_dur = int(e.get('duration') or 0)
-                    if sc_id:
-                        vid = f"sc_{sc_id}"
-                        s = self.score_match(title or query, artist, duration, c_title, c_arts, c_dur)
-                        candidates.append((s, vid, c_title, c_arts, c_dur, 'soundcloud'))
-        except Exception as sc_err:
-            logger.debug(f"SoundCloud fallback search error in find_best_match: {sc_err}")
-
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        if candidates and candidates[0][0] > 0:
-            logger.info(f"🎯 Best Matched Track (Score: {candidates[0][0]} from {candidates[0][5]}): {candidates[0][2]} [{candidates[0][1]}]")
-            return candidates[0][1]
-
-        # ۳. در صورت عدم پیدا شدن کاندیدا، به نخستین نتیجه سرچ تکیه کن
-        if candidates:
-            return candidates[0][1]
+        searches = (
+            ('ytmusic', lambda: self._ytmusic_candidates(search_query, "songs")),
+            ('ytmusic-video', lambda: self._ytmusic_candidates(search_query, "videos")),
+            ('soundcloud', lambda: self._flat_candidates(f"scsearch10:{search_query}")),
+            ('youtube', lambda: self._flat_candidates(f"ytsearch10:{search_query}")),
+        )
+        for source, run in searches:
+            best = self.pick_candidates(run(), title, artist, duration)
+            if best:
+                score, cand = best[0]
+                logger.info(f"🎯 Match from {source} (score {score}): {cand['title']} [{cand['id']}]")
+                request_log.step(f"match {source}: {cand['title']} / {cand['artist']} {cand['duration']}s score={score}")
+                return cand['id']
+            request_log.step(f"match {source}: none")
         return None
+
+    @staticmethod
+    def pick_candidates(candidates, title, artist, duration):
+        """Keep only candidates that are the requested song, best first."""
+        kept = []
+        for cand in candidates:
+            ok, score, _ = check_song(title, artist, duration, cand['title'], cand['artist'], cand['duration'])
+            if ok:
+                kept.append((score, cand))
+        return sorted(kept, key=lambda item: item[0], reverse=True)
+
+    def _ytmusic_candidates(self, query, kind):
+        try:
+            found = self.yt.search(query, filter=kind, limit=12) or []
+        except Exception as e:
+            logger.warning(f"YTMusic {kind} search failed: {e}")
+            return []
+        return [{
+            'id': row['videoId'],
+            'url': f"https://www.youtube.com/watch?v={row['videoId']}",
+            'title': row.get('title') or '',
+            'artist': ', '.join(a.get('name') or '' for a in row.get('artists') or []),
+            'duration': self._seconds(row.get('duration_seconds') or row.get('duration')),
+        } for row in found if row.get('videoId')]
+
+    @staticmethod
+    def _flat_candidates(search):
+        """List yt-dlp search results without downloading anything."""
+        opts = {'extract_flat': True, 'quiet': True, 'skip_download': True, 'no_warnings': True, 'socket_timeout': 8}
+        if search.startswith('ytsearch') and getattr(Config, 'YOUTUBE_PROXY', None):
+            opts['proxy'] = Config.YOUTUBE_PROXY
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                entries = (ydl.extract_info(search, download=False) or {}).get('entries') or []
+        except Exception as e:
+            logger.warning(f"Search failed [{search}]: {e}")
+            return []
+        soundcloud = search.startswith('scsearch')
+        return [{
+            'id': f"sc_{e['id']}" if soundcloud else e['id'],
+            'url': f"https://api.soundcloud.com/tracks/{e['id']}" if soundcloud else f"https://www.youtube.com/watch?v={e['id']}",
+            'title': e.get('title') or '',
+            'artist': e.get('uploader') or e.get('channel') or '',
+            'duration': int(e.get('duration') or 0),
+        } for e in entries if e and e.get('id')]
+
+    @staticmethod
+    def _seconds(value):
+        if isinstance(value, (int, float)):
+            return int(value)
+        total = 0
+        try:
+            for part in str(value or '').split(':'):
+                total = total * 60 + int(part)
+        except ValueError:
+            return 0
+        return total
+
+    def _known_duration(self, video_id):
+        """Length of the requested video, so a substitute can be compared with it."""
+        try:
+            return int(self.yt.get_song(video_id)['videoDetails']['lengthSeconds']) or None
+        except Exception:
+            return None
+
+    def _substitutes(self, video_id, title, artist, duration):
+        """Verified copies of the same song elsewhere, lazily, source by source."""
+        if not is_known(title):
+            return
+        main_artist = re.split(r'[,&]', artist or '')[0].strip() if is_known(artist) else ''
+        query = f"{main_artist} {title}".strip()
+        seen = {video_id}
+        # SoundCloud first: it has no datacenter bot wall.
+        for run in (
+            lambda: self._flat_candidates(f"scsearch10:{query}"),
+            lambda: self._ytmusic_candidates(query, "songs"),
+            lambda: self._ytmusic_candidates(query, "videos"),
+            lambda: self._flat_candidates(f"ytsearch10:{query}"),
+        ):
+            for score, cand in self.pick_candidates(run(), title, artist, duration)[:3]:
+                if cand['id'] not in seen:
+                    seen.add(cand['id'])
+                    yield cand
 
     def get_video_info(self, video_id):
         """
@@ -463,38 +446,31 @@ class YouTubeService:
                 expected_dur = None
 
         clean_art = re.sub(r'\s*-\s*Topic$', '', raw_artist, flags=re.IGNORECASE).strip()
-        clean_search_art = clean_art.replace(',', ' ').strip()
-        search_query = f"{clean_search_art} {raw_title}".strip()
-        if search_query in ['Unknown Artist Unknown Track', 'Unknown Artist YouTube Track', 'Unknown Track']:
-            search_query = ""
 
-        # ساخت لیست سورس‌ها با اولویت‌بندی هوشمند
         if source_url and ('soundcloud.com' in source_url or video_id.startswith('sc_')):
-            sources = [source_url]
-            if search_query:
-                sources.append(f"scsearch3:{search_query}")
-                sources.append(f"ytsearch3:{search_query}")
+            direct = source_url
         elif video_id.startswith('sc_'):
-            raw_sc_id = video_id.replace('sc_', '')
-            sources = [f"https://api.soundcloud.com/tracks/{raw_sc_id}"]
-            if search_query:
-                sources.append(f"scsearch3:{search_query}")
-                sources.append(f"ytsearch3:{search_query}")
+            direct = f"https://api.soundcloud.com/tracks/{video_id[3:]}"
         else:
-            sources = [f"https://www.youtube.com/watch?v={video_id}"]
-            if search_query:
-                # اولویت با ساندکلاد برای فال‌بک چون در دیتاسنترها بلاک یوتیوب و 403 ندارد
-                sources.append(f"scsearch3:{search_query}")
-                sources.append(f"ytsearch3:{search_query}")
-                # اگر چند خواننده بود، فال‌بک با خواننده اول هم اضافه شود
-                if ',' in clean_art:
-                    first_art = clean_art.split(',')[0].strip()
-                    if first_art:
-                        sources.append(f"scsearch3:{first_art} {raw_title}")
+            direct = f"https://www.youtube.com/watch?v={video_id}"
 
         logger.info(f"[*] Starting Multi-Source Download for [{video_id}] | Expected Dur: {expected_dur}s | Quality: {target_quality}kbps")
 
-        for source in sources:
+        async def sources():
+            yield direct, None
+            length = expected_dur
+            if not length and not video_id.startswith('sc_'):
+                length = await asyncio.to_thread(self._known_duration, video_id)
+            found = self._substitutes(video_id, raw_title, clean_art, length)
+            while True:
+                cand = await asyncio.to_thread(next, found, None)
+                if cand is None:
+                    return
+                yield cand['url'], cand
+
+        async for source, cand in sources():
+            # Leftovers of a failed attempt must not be mistaken for this one.
+            self.cleanup(video_id=video_id)
             output_template = os.path.join(self.download_dir, f"{video_id}.%(ext)s")
             ydl_opts = {
                 # bestaudio first; fall back to progressive muxed streams (itag 18)
@@ -541,7 +517,7 @@ class YouTubeService:
                 ydl_opts['ffmpeg_location'] = self.ffmpeg_path
 
             # لود کردن کوکی‌ها برای سورس‌های وب در صورت وجود
-            if os.path.exists(Config.YT_COOKIES_PATH) and not source.startswith('scsearch'):
+            if os.path.exists(Config.YT_COOKIES_PATH) and 'youtube.com' in source:
                 try:
                     if os.path.getsize(Config.YT_COOKIES_PATH) > 50:
                         ydl_opts['cookiefile'] = Config.YT_COOKIES_PATH
@@ -557,29 +533,24 @@ class YouTubeService:
                     # ✂️ حذف سکوت‌های زائد ابتدای فایل (Smart Silence Stripper)
                     self.strip_leading_silence(final_path)
 
-                    # 🛡 اعتبارسنجی مدت‌زمان فایل دانلودشده برای سورس‌های فال‌بک (Fallback Integrity Guard)
-                    is_direct_source = ('watch?v=' in source or 'soundcloud.com/' in source) and not ('search' in source)
-                    if not is_direct_source and expected_dur and expected_dur > 30:
-                        try:
-                            audio_check = MP3(final_path)
-                            actual_dur = int(audio_check.info.length)
-                            if abs(actual_dur - expected_dur) > 18:
-                                logger.warning(
-                                    f"⚠️ Fallback source [{source}] produced duration {actual_dur}s "
-                                    f"which deviates from expected {expected_dur}s. Rejecting false match."
-                                )
-                                if os.path.exists(final_path):
-                                    os.remove(final_path)
-                                continue
-                        except Exception as dur_err:
-                            logger.debug(f"Duration check non-fatal error: {dur_err}")
+                    # Previews and cut files: the substitute must be as long as its listing said.
+                    if cand and cand['duration']:
+                        actual = int(MP3(final_path).info.length)
+                        if abs(actual - cand['duration']) > 20:
+                            logger.warning(f"⚠️ [{source}] gave {actual}s instead of {cand['duration']}s. Rejected.")
+                            request_log.step(f"download {source}: cut file {actual}s")
+                            self.cleanup(video_id=video_id)
+                            continue
 
+                    request_log.step(f"download ok {source}" + (f" ({cand['title']} / {cand['artist']})" if cand else ""))
                     logger.info(f"[+] Successfully downloaded via [{source}]: {final_path}")
                     if metadata:
                         self.apply_metadata_to_file(final_path, metadata)
                     return final_path
+                request_log.step(f"download failed {source}")
             except Exception as e:
                 logger.warning(f"[-] Source failed [{source}]: {e}")
+                request_log.step(f"download failed {source}: {str(e)[:80]}")
                 continue
 
         logger.error(f"[-] All download sources exhausted for: {video_id}")

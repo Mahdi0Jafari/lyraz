@@ -1,8 +1,18 @@
 # core/logger.py
 
 import os
+import re
 import logging
 from logging.handlers import RotatingFileHandler
+
+_BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}")
+
+
+class _HideTokens(logging.Formatter):
+    """Telegram file links carry the bot token; keep it out of the log files."""
+    def format(self, record):
+        return _BOT_TOKEN_RE.sub("<token>", super().format(record))
+
 
 def setup_logger(service_name, log_filename):
     """
@@ -20,7 +30,7 @@ def setup_logger(service_name, log_filename):
     file_path = os.path.join(log_dir, log_filename)
     
     # فرمت استاندارد و ماشین-خوان
-    formatter = logging.Formatter('%(asctime)s - [%(levelname)s] - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+    formatter = _HideTokens('%(asctime)s - [%(levelname)s] - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
     
     # فایل لاگ با قابلیت چرخش (حداکثر 5 مگابایت، نگهداری 2 نسخه پشتیبان)
     # delay=False باعث می‌شود فایل در لایه سیستم‌عامل بلافاصله ساخته/باز شود
@@ -47,6 +57,16 @@ def setup_logger(service_name, log_filename):
     logger.addHandler(file_handler)
     logger.addHandler(stream_handler)
     
+    # Modules log under their own names ("core.…", "huey"). Without these handlers
+    # everything below WARNING from the real work was silently dropped.
+    for name in ("core", "huey"):
+        module_logger = logging.getLogger(name)
+        module_logger.setLevel(logging.INFO)
+        module_logger.handlers.clear()
+        module_logger.addHandler(file_handler)
+        module_logger.addHandler(stream_handler)
+        module_logger.propagate = False
+
     # مسدود کردن اسپم‌های بی‌ارزشِ کتابخانه‌های جانبی (کاهش نویز شبکه)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("werkzeug").setLevel(logging.WARNING)

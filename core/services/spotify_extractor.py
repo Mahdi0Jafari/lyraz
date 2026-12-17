@@ -113,6 +113,34 @@ class SpotifyExtractorService:
             })
         return artists
 
+    def find_track_url(self, title, artist, duration=None):
+        """Spotify link of exactly this song, or None. One quick try: a user is waiting."""
+        from core.services.matching import check, is_known
+        if not is_known(title) or not is_known(artist):
+            return None
+        try:
+            token = self.get_access_token()
+            if not token:
+                return None
+            resp = self.session.get(
+                f"{API_BASE}/search",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": f"{artist} {title}", "type": "track", "limit": 10},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            items = (resp.json().get("tracks") or {}).get("items") or []
+        except Exception as e:
+            logger.warning(f"Spotify track lookup failed: {e}")
+            return None
+        best_url, best_score = None, 0
+        for item in filter(None, items):
+            names = ", ".join(a.get("name") or "" for a in item.get("artists") or [])
+            ok, score, _ = check(title, artist, duration, item.get("name"), names, (item.get("duration_ms") or 0) / 1000)
+            if ok and score > best_score:
+                best_url, best_score = f"https://open.spotify.com/track/{item['id']}", score
+        return best_url
+
     def suggest_artists_by_genre(self, genre_query, limit=12):
         """پیشنهاد خودکار هنرمندان برتر یک سبک یا کلیدواژه از اسپاتیفای"""
         genre_query = (genre_query or "").strip()

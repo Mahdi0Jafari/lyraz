@@ -15,6 +15,7 @@ from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 
 from core.config import Config
+from core.services import request_log
 from core.services.youtube import YouTubeService
 from core.services.spotify_official import spotify_keyless 
 from core.services.soundcloud import soundcloud_service 
@@ -319,6 +320,7 @@ async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         artist = info.get('artist', 'Unknown Artist')
     except:
         title, artist = "YouTube Track", "Unknown Artist"
+    request_log.wanted(title, artist)
 
     # ⚡️ Fast-Track: vault, then @MusicsHuntersbot cloud leech (avoids yt-dlp bot checks)
     from core.services.telegram_leech_service import telegram_leech_service
@@ -374,6 +376,8 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     if sp_data.get('status') == 'error':
         logger.warning(f"Spotify link failed: {sp_data.get('message')}")
+        request_log.step(f"spotify link failed: {sp_data.get('message')}")
+        request_log.finish("failed")
         await status_msg.edit_text(t("link_failed"))
         return
 
@@ -384,11 +388,12 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         sp_id = sp_data.get('id')
         cover_url = sp_data.get('cover')
         duration = sp_data.get('duration')
+        request_log.wanted(title, artist, duration)
 
         # ⚡️ Fast-Track 1: Instant Database Vault Check (<300ms Delivery)
         from core.services.telegram_leech_service import telegram_leech_service
         existing, match_type = telegram_leech_service.find_existing_in_vault(
-            spotify_id=sp_id, title=title, artist=artist
+            spotify_id=sp_id, title=title, artist=artist, duration=duration
         )
         if existing and (existing.get('file_id') or existing.get('storage_message_id')):
             logger.info(f"⚡️ [Fast-Track] Instant vault delivery for Spotify track '{title}' via {match_type}")
@@ -400,7 +405,9 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         userbot_status = telegram_leech_service.get_status()
         if userbot_status.get('is_connected'):
             await status_msg.edit_text(t("getting", title=html.escape(title or "the song")), parse_mode=ParseMode.HTML)
-            leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(url)
+            leech_ok, leech_data, leech_reason = await telegram_leech_service.ingest_and_register_track(
+                url, title=title, artist=artist, duration=duration
+            )
             if leech_ok and leech_data.get('file_id'):
                 delivered = await deliver_instant_cached_track(update, context, leech_data, status_msg)
                 if delivered:
@@ -413,6 +420,7 @@ async def handle_spotify_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception: pass
         vid = await asyncio.to_thread(yt_service.find_best_match, sp_data['search_query'], title, artist, duration)
         if not vid:
+            request_log.finish("failed")
             await status_msg.edit_text(t("song_not_found"))
             return
 
@@ -465,6 +473,8 @@ async def handle_soundcloud_link(update: Update, context: ContextTypes.DEFAULT_T
     
     if sc_data.get('status') == 'error':
         logger.warning(f"SoundCloud link failed: {sc_data.get('message')}")
+        request_log.step(f"soundcloud link failed: {sc_data.get('message')}")
+        request_log.finish("failed")
         await status_msg.edit_text(t("link_failed"))
         return
 
@@ -475,6 +485,7 @@ async def handle_soundcloud_link(update: Update, context: ContextTypes.DEFAULT_T
         cover_url = sc_data.get('cover')
         duration = sc_data.get('duration')
         vid = sc_data['id']
+        request_log.wanted(title, artist, duration)
 
         await dispatch_to_huey(update, context, vid, title, artist, status_msg, cover_url=cover_url, duration=duration)
 
@@ -569,6 +580,8 @@ async def deliver_instant_cached_track(update: Update, context: ContextTypes.DEF
     )
 
     if delivery_res:
+        request_log.step("sent from vault")
+        request_log.finish("sent", cached_track)
         if status_msg:
             try:
                 await status_msg.delete()
@@ -624,7 +637,9 @@ async def dispatch_to_huey(update: Update, context: ContextTypes.DEFAULT_TYPE, v
         c_track = get_track_by_youtube_id(vid)
         if not c_track:
             from core.services.telegram_leech_service import telegram_leech_service
-            c_track, _ = telegram_leech_service.find_existing_in_vault(youtube_id=vid, title=title, artist=artist)
+            c_track, _ = telegram_leech_service.find_existing_in_vault(
+                youtube_id=vid, title=title, artist=artist, duration=duration
+            )
         if c_track and not isinstance(c_track, dict):
             c_track = dict(c_track)
         u_role = get_user_role(user.id)
@@ -663,7 +678,8 @@ async def dispatch_to_huey(update: Update, context: ContextTypes.DEFAULT_TYPE, v
         cover_url=cover_url,
         duration=duration,
         priority=user_prio,
-        spotify_url=spotify_url
+        spotify_url=spotify_url,
+        request_id=request_log.current()
     )
 
 async def show_referral_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -910,6 +926,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(plain, reply_markup=q_markup)
         return
 
+    # From here on the message is a link, a search or a complaint: keep it, so a wrong song can be traced.
+    request_log.start(user.id, text)
+
     # --- Smart Link Detection ---
     if re.match(r'(https?://)?(www\.)?(youtube\.com|youtu\.be|music\.youtube\.com)/.+', text):
         await handle_youtube_link(update, context, text)
@@ -932,6 +951,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         results = await asyncio.to_thread(yt_service.search, text)
         if not results:
+            request_log.finish("failed")
             await status_msg.edit_text(t("search_empty"))
             return
 
@@ -940,6 +960,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'query': text,
             'results': results
         }
+        request_log.step(f"search results: {len(results)}")
+        request_log.finish("search")
 
         has_hub = bool(await asyncio.to_thread(get_user_current_session, user.id))
         msg_text, markup = build_search_keyboard(results, text, has_hub, page=0, page_size=4)
@@ -950,6 +972,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.error(f"Text Search Error: {e}")
+        request_log.step(f"search error: {str(e)[:150]}")
+        request_log.finish("failed")
         await status_msg.edit_text(t("search_error"))
 
 # ==========================================
@@ -1145,6 +1169,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(t("getting_song"))
             info = await asyncio.to_thread(yt_service.get_video_info, vid)
             if info:
+                request_log.start(user.id, f"button {vid}", info['title'], info['artist'])
                 await dispatch_to_huey(update, context, vid, info['title'], info['artist'], query.message)
             else:
                 await query.edit_message_text(t("song_failed"))
@@ -1532,6 +1557,7 @@ async def youtube_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else: title, artist = meta_part, "Unknown"
 
         title, artist = title.strip(), artist.strip()
+        request_log.start(update.effective_user.id, msg, title, artist)
         status_msg = await update.message.reply_text(t("getting_song"))
         await dispatch_to_huey(update, context, vid, title, artist, status_msg)
     except Exception as e:

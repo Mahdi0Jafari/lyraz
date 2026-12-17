@@ -353,6 +353,19 @@ def init_db():
             c.execute('CREATE INDEX IF NOT EXISTS idx_campaign_tracks_cid ON campaign_tracks(campaign_id);')
             c.execute('CREATE INDEX IF NOT EXISTS idx_campaign_tracks_status ON campaign_tracks(status);')
             
+            # Read by every autopilot tick, also before the first playlist is ingested.
+            c.execute("""CREATE TABLE IF NOT EXISTS playlist_meta (
+                source TEXT PRIMARY KEY,
+                title TEXT,
+                image_url TEXT,
+                spotify_id TEXT
+            )""")
+
+            # 12. Song request log (capped size, see core/services/request_log.py)
+            from core.services.request_log import SCHEMA as REQUEST_LOG_SCHEMA
+            c.execute(REQUEST_LOG_SCHEMA)
+            c.execute('CREATE INDEX IF NOT EXISTS idx_song_requests_user ON song_requests(user_id, id);')
+
             conn.commit()
             print("✅ Database Schema V4.6 Optimized & Ready (WAL + Foreign Keys + Referrals + Downloads + Ingestion + Artist Hubs)")
             
