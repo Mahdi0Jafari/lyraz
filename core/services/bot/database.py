@@ -250,6 +250,13 @@ def update_user_session(telegram_id, session_token):
     except sqlite3.Error as e:
         logger.error(f"Update Session Error: {e}")
 
+# users.current_session = '' means "left on purpose"; NULL means "never set", which may be auto-recovered.
+LEFT_HUB = ''
+
+def leave_user_session(telegram_id):
+    """خروج خواسته‌ی کاربر از هاب؛ تا انتخاب دوباره، هیچ هابی خودکار وصل نمی‌شود."""
+    update_user_session(telegram_id, LEFT_HUB)
+
 def get_user_current_session(telegram_id):
     """دریافت هاب فعالِ کاربر (از پروفایل شخصی، نه از جدول سشن‌ها)"""
     conn = get_db_connection()
@@ -269,8 +276,11 @@ def get_user_session_token(telegram_id):
     دریافت هاب فعال کاربر با قابلیت بازیابی خودکار:
     اگر current_session خالی باشد اما کاربر صاحب یک هاب فعال در دیتابیس باشد،
     آن هاب را به صورت خودکار بازیابی و ست می‌کند تا خطای کاذب عدم اتصال پیش نیاید.
+    اگر کاربر خودش از هاب خارج شده باشد (LEFT_HUB)، بازیابی انجام نمی‌شود.
     """
     token = get_user_current_session(telegram_id)
+    if token == LEFT_HUB:
+        return None
     if not token:
         internal_uid = get_user_id(telegram_id)
         if internal_uid:
@@ -285,7 +295,8 @@ def get_session_info(token):
     conn = get_db_connection()
     if not conn: return None
     try:
-        return conn.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
+        row = conn.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
+        return dict(row) if row else None  # dict: callers use .get(), which sqlite3.Row lacks
     except sqlite3.Error as e:
         logger.error(f"Get Session Info Error: {e}")
         return None

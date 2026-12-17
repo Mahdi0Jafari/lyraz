@@ -17,6 +17,7 @@ from .database import (
     get_session_info, get_settings, get_channel_template,
     get_track_by_youtube_id
 )
+from .texts import t, site_button
 
 logger = logging.getLogger(__name__)
 
@@ -290,10 +291,7 @@ async def process_track_and_queue(update, context, track_meta, is_upload=False, 
     # ==========================
     if not target_token:
         # User not connected to Hub -> just return file
-        base_url = Config.BASE_URL.rstrip('/') if Config.BASE_URL else "http://localhost:5000"
-        hub_reply_markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🌐 Open Web Player & Connect", url=base_url)
-        ]])
+        hub_reply_markup = InlineKeyboardMarkup([[site_button(user)]])
 
         if track_meta.get('youtube_id'):
             # await context.bot.send_chat_action(chat_id=user.id, action=ChatAction.UPLOAD_VOICE)
@@ -310,8 +308,8 @@ async def process_track_and_queue(update, context, track_meta, is_upload=False, 
             
         await context.bot.send_message(
             user.id, 
-            "⚠️ *Track saved!*\n\nTo play this synchronously on the site, open the Web Player, scan the QR code to connect your bot, then send tracks.",
-            parse_mode=ParseMode.MARKDOWN,
+            t(user, "track_saved"),
+            parse_mode=ParseMode.HTML,
             reply_markup=hub_reply_markup
         )
         return

@@ -2,6 +2,7 @@
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from core.config import Config
+from .texts import t
 
 def get_main_menu_keyboard():
     """
@@ -179,10 +180,11 @@ def get_queue_keyboard(token, is_admin=True, total_items=0, has_active=True, is_
 
     return InlineKeyboardMarkup(buttons)
 
-def build_search_keyboard(results, query, page=0, page_size=4):
+def build_search_keyboard(results, query, user, has_hub, page=0, page_size=4):
     """
     Paginated search results keyboard with Next/Previous navigation and status indicators.
     """
+    import html
     import re
     total_results = len(results)
     total_pages = max(1, (total_results + page_size - 1) // page_size)
@@ -213,9 +215,8 @@ def build_search_keyboard(results, query, page=0, page_size=4):
     buttons.append(nav_row)
     buttons.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_search")])
 
-    msg_text = (
-        f"🎶 *Search Results for:* _{query}_\n"
-        f"Showing tracks *{start_idx + 1}-{end_idx}* of *{total_results}*:\n"
-        f"Select a track below to play on your Hub:"
-    )
+    msg_text = t(
+        user, "search_results",
+        query=html.escape(query), first=start_idx + 1, last=end_idx, total=total_results
+    ) + t(user, "pick_hub" if has_hub else "pick_file")
     return msg_text, InlineKeyboardMarkup(buttons)

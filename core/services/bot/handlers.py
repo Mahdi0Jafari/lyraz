@@ -17,7 +17,7 @@ from core.services.youtube import YouTubeService
 from core.services.spotify_official import spotify_keyless 
 from core.services.soundcloud import soundcloud_service 
 from .database import (
-    bot_db_exec, get_user_id, update_user_session, get_session_info,
+    bot_db_exec, get_user_id, update_user_session, leave_user_session, get_session_info,
     get_user_current_session, get_user_session_token, get_db_connection,
     set_device_name, get_active_sessions, get_track_by_youtube_id,
     get_user_role, check_user_quota_status, register_referral, get_user_referral_stats
@@ -26,6 +26,7 @@ from .keyboards import (
     get_main_menu_keyboard, get_smart_buttons, get_onboarding_keyboard,
     get_queue_keyboard, build_search_keyboard
 )
+from .texts import t, no_hub_prompt, site_button, search_button, my_hubs_button
 from .logic import (
     process_track_and_queue, 
     ensure_track_and_process, 
@@ -67,7 +68,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_new_admin = await activate_session_and_notify(token, user.id, user.first_name, context)
         
         if is_new_admin is None:
-            await update.message.reply_text("❌ Invalid or Expired Hub Link.")
+            # Don't leave the user attached to a Hub that doesn't exist
+            await asyncio.to_thread(update_user_session, user.id, current_token)
+            await update.message.reply_text(
+                t(user, "bad_hub_link"),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[site_button(user)]])
+            )
             return
 
         session = await asyncio.to_thread(get_session_info, token)
@@ -850,17 +857,26 @@ async def close_menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=ReplyKeyboardRemove()
     )
 
+async def send_no_hub_prompt(update: Update):
+    """One helpful answer for every Hub feature opened without an active Hub"""
+    user = update.effective_user
+
+    def owns_hubs():
+        internal_uid = get_user_id(user.id)
+        return bool(internal_uid and get_active_sessions(internal_uid))
+
+    text, markup = no_hub_prompt(user, owns_hubs=await asyncio.to_thread(owns_hubs))
+    await update.effective_message.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
+    )
+
 async def handle_queue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /queue command"""
     user = update.effective_user
     if not user: return
     token = await asyncio.to_thread(get_user_session_token, user.id)
     if not token:
-        await update.message.reply_text(
-            "❌ <b>You are not connected to any Hub yet.</b>\nOpen the Web Player on your screen and scan the QR code.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=get_main_menu_keyboard()
-        )
+        await send_no_hub_prompt(update)
         return
     q_text, q_markup = await render_queue_info(user.id, token)
     try:
@@ -876,19 +892,13 @@ async def leave_hub_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user: return
     current_token = await asyncio.to_thread(get_user_current_session, user.id)
     if not current_token:
-        await update.message.reply_text(
-            "ℹ️ <b>You are not currently connected to any Hub.</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=get_main_menu_keyboard()
-        )
+        await send_no_hub_prompt(update)
         return
     session = await asyncio.to_thread(get_session_info, current_token)
     d_name = (session['device_name'] or f"Hub-{current_token[:4]}") if session else "Hub"
-    await asyncio.to_thread(update_user_session, user.id, None)
+    await asyncio.to_thread(leave_user_session, user.id)
     await update.message.reply_text(
-        f"🚪 <b>Disconnected from {html.escape(d_name)}!</b>\n\n"
-        "Your music searches and requests will no longer be routed to this Hub.\n"
-        "To connect to another Hub, scan its QR code or tap <b>📺 My Hubs</b>.",
+        t(user, "left_hub", name=html.escape(d_name)),
         parse_mode=ParseMode.HTML,
         reply_markup=get_main_menu_keyboard()
     )
@@ -912,30 +922,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
         
     if text in ["📖 Setup Guide", "❓ Help", "📖 Guide"]: 
-        guide_text = (
-            "🚀 *Lyraz Hubs Quick Guide:*\n\n"
-            "1️⃣ *Connect Hub:* Open the Web Player on your screen/TV and scan the QR code with your phone.\n"
-            "2️⃣ *Play Music:* Paste any Spotify playlist or YouTube link here—it will download and play live on your Hub.\n"
-            "3️⃣ *Remote Control:* Tap 'Remote Control' in the menu to manage volume, seeking, and playback.\n"
-            "4️⃣ *Track Queue:* Tap 'Queue' anytime to view upcoming tracks in your active session."
+        await update.message.reply_text(
+            t(user, "guide"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[site_button(user)], [search_button(user)]]),
+            disable_web_page_preview=True
         )
-        await update.message.reply_text(guide_text, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_menu_keyboard())
         return
 
     if text in ["🔍 Search Music", "🔍 Search"]:
-        bot_username = Config.BOT_USERNAME
         await update.message.reply_text(
-            f"🔎 *How to Search:*\n"
-            f"Simply type `@{bot_username} [song name/artist]` right here in the chat, or tap the button below!",
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔍 Open Search Panel", switch_inline_query_current_chat="")]
-            ])
+            t(user, "search_help"),
+            reply_markup=InlineKeyboardMarkup([[search_button(user)]])
         )
         return
         
     if text in ["📥 Download Link", "📥 Download"]:
-        await update.message.reply_text("🔗 Send me any valid *Spotify* (track/playlist) or *YouTube* link to start playback.", parse_mode=ParseMode.MARKDOWN)
+        await update.message.reply_text(t(user, "send_link"), parse_mode=ParseMode.HTML)
         return
 
     if text in ["🎁 Invite Friends", "🎁 Invite", "🎁 Referral"]:
@@ -945,7 +948,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text in ["🎛 Remote Control", "🎛 Remote"]:
         token = await asyncio.to_thread(get_user_session_token, user.id)
         if not token:
-            await update.message.reply_text("❌ You are not connected to any Hub yet. Scan the QR code on your Web Player to get started.", reply_markup=get_main_menu_keyboard())
+            await send_no_hub_prompt(update)
             return
         base_url = Config.BASE_URL.rstrip('/') if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "https://lyraz.ir"
         remote_url = f"{base_url}/remote/{token}"
@@ -961,11 +964,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text in ["📋 Queue", "📋 Playlist", "/queue"] or text.lower().strip() == "queue":
         token = await asyncio.to_thread(get_user_session_token, user.id)
         if not token:
-            await update.message.reply_text(
-                "❌ <b>You are not connected to any Hub yet.</b>\nScan the QR code on your Web Player to get started.",
-                parse_mode=ParseMode.HTML,
-                reply_markup=get_main_menu_keyboard()
-            )
+            await send_no_hub_prompt(update)
             return
         q_text, q_markup = await render_queue_info(user.id, token)
         try:
@@ -1020,11 +1019,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # --- Interactive Search Results with Pagination (Reddit UX Best Practice) ---
-    status_msg = await update.message.reply_text(f"🔎 Searching for *{text}*...", parse_mode=ParseMode.MARKDOWN)
+    status_msg = await update.message.reply_text(t(user, "searching", query=html.escape(text)), parse_mode=ParseMode.HTML)
     try:
         results = await asyncio.to_thread(yt_service.search, text)
         if not results:
-            await status_msg.edit_text("❌ No matching songs found. Try a different keyword.")
+            await status_msg.edit_text(t(user, "search_empty"))
             return
 
         # Store in user session cache for pagination
@@ -1033,15 +1032,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'results': results
         }
 
-        msg_text, markup = build_search_keyboard(results, text, page=0, page_size=4)
+        has_hub = bool(await asyncio.to_thread(get_user_current_session, user.id))
+        msg_text, markup = build_search_keyboard(results, text, user, has_hub, page=0, page_size=4)
         await status_msg.edit_text(
             msg_text,
-            parse_mode=ParseMode.MARKDOWN,
+            parse_mode=ParseMode.HTML,
             reply_markup=markup
         )
     except Exception as e:
         logger.error(f"Text Search Error: {e}")
-        await status_msg.edit_text("❌ An error occurred during search.")
+        await status_msg.edit_text(t(user, "search_error"))
 
 # ==========================================
 # 🎵 OTHER HANDLERS
@@ -1069,15 +1069,10 @@ async def list_devices(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_token, session_list = await asyncio.to_thread(fetch_devices_data)
 
     if not session_list:
-        base_url = Config.BASE_URL if hasattr(Config, 'BASE_URL') and Config.BASE_URL else "the website"
-        await update.message.reply_text(
-            f"❌ *No connected Hubs found.*\n\nOpen [Lyraz Web Player]({base_url}) on your TV/PC and scan the QR code to create one.",
-            parse_mode=ParseMode.MARKDOWN,
-            disable_web_page_preview=True
-        )
+        await send_no_hub_prompt(update)
         return
 
-    await update.message.reply_text("📡 *Your Live Hubs:*\n_Select a Hub to make it active, or share its Live Player link._", parse_mode=ParseMode.MARKDOWN)
+    await update.effective_message.reply_text("📡 *Your Live Hubs:*\n_Select a Hub to make it active, or share its Live Player link._", parse_mode=ParseMode.MARKDOWN)
     for sess in session_list:
         token = sess['token']
         d_name = sess['device_name'] or f"Hub-{token[:4]}"
@@ -1089,7 +1084,7 @@ async def list_devices(update: Update, context: ContextTypes.DEFAULT_TYPE):
         label = f"👤 {d_name} (Guest Mode)" if is_guest else f"📡 {d_name}"
         if is_cur: label = f"🟢 {d_name} (Active Hub)"
         
-        await update.message.reply_text(label, reply_markup=get_smart_buttons(token, is_cur, is_admin=is_admin))
+        await update.effective_message.reply_text(label, reply_markup=get_smart_buttons(token, is_cur, is_admin=is_admin))
 
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1199,13 +1194,16 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.answer("⚠️ Search expired. Please type a new search.", show_alert=True)
                 return
 
+            has_hub = bool(await asyncio.to_thread(get_user_current_session, user.id))
             msg_text, markup = build_search_keyboard(
                 search_cache['results'], 
                 search_cache['query'], 
+                user,
+                has_hub,
                 page=target_page, 
                 page_size=4
             )
-            await query.edit_message_text(msg_text, parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
+            await query.edit_message_text(msg_text, parse_mode=ParseMode.HTML, reply_markup=markup)
             await query.answer()
         except Exception as e:
             logger.error(f"Search pagination callback error: {e}")
@@ -1349,17 +1347,15 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("leave_"):
         target_token = data.replace("leave_", "")
-        await asyncio.to_thread(update_user_session, user.id, None)
+        left = await asyncio.to_thread(get_session_info, target_token)
+        d_name = (left['device_name'] if left else None) or f"Hub-{target_token[:4]}"
+        await asyncio.to_thread(leave_user_session, user.id)
         await query.answer("🚪 Disconnected from Hub.", show_alert=True)
         try:
             await query.edit_message_text(
-                "🚪 <b>Disconnected from Hub</b>\n\n"
-                "Your bot searches and requests will no longer be sent to this Hub.\n"
-                "To join another Hub, scan its QR code or tap <b>📺 My Hubs</b> below.",
+                t(user, "left_hub", name=html.escape(d_name)),
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("📺 My Hubs", callback_data="open_my_hubs")
-                ]])
+                reply_markup=InlineKeyboardMarkup([[my_hubs_button(user)]])
             )
         except Exception: pass
 
