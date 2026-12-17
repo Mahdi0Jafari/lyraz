@@ -1167,10 +1167,18 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         vid = data[3:]
         try:
             await query.edit_message_text(t("getting_song"))
-            info = await asyncio.to_thread(yt_service.get_video_info, vid)
+            # The search result already says which song this is, with its exact length.
+            results = (context.user_data.get('search_cache') or {}).get('results') or []
+            row = next((r for r in results if r.get('videoId') == vid), None)
+            if row and row.get('title') and row.get('artists'):
+                info = {'title': row['title'],
+                        'artist': ', '.join(a['name'] for a in row['artists'] if a.get('name'))}
+            else:
+                info = await asyncio.to_thread(yt_service.get_video_info, vid)
             if info:
-                request_log.start(user.id, f"button {vid}", info['title'], info['artist'])
-                await dispatch_to_huey(update, context, vid, info['title'], info['artist'], query.message)
+                length = int((row or {}).get('duration_seconds') or 0) or None
+                request_log.start(user.id, f"button {vid}", info['title'], info['artist'], length)
+                await dispatch_to_huey(update, context, vid, info['title'], info['artist'], query.message, duration=length)
             else:
                 await query.edit_message_text(t("song_failed"))
         except Exception as e:
@@ -1575,10 +1583,10 @@ async def sync_vault_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     msg = await update.message.reply_text("🔄 Synchronizing database with Telegram Cloud Vault...")
     from core.tasks import sync_vault_from_channel
-    count = await sync_vault_from_channel(context.bot)
+    count = await sync_vault_from_channel(full="full" in (context.args or []))
     await msg.edit_text(
         f"✅ *Vault Synchronization Complete!*\n\n"
-        f"📦 Total verified tracks indexed: *{count}*",
+        f"📦 Songs added or updated: *{count}*",
         parse_mode=ParseMode.MARKDOWN
     )
 

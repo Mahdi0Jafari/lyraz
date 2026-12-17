@@ -3,12 +3,13 @@ import sys
 import os
 import gc
 import ctypes
+import threading
 
 # افزودن مسیر جاری به PATH پایتون (برای اطمینان از پیدا شدن پوشه core)
 sys.path.append(os.getcwd())
 
 from huey import signals
-from huey.consumer import Consumer
+from huey.consumer import Consumer, Worker
 from core.tasks import huey
 from core.logger import setup_logger
 
@@ -45,8 +46,42 @@ def on_task_finish(signal, task, exc=None):
     if _libc:
         _libc.malloc_trim(0)
 
+# Vault filling used to hold every worker, so a listener waited until one was free.
+# Only this many threads may take background jobs; the remaining one is always for people.
+BACKGROUND_THREADS = 3
+LISTENER_PRIORITY = 40  # lowest priority a request from a person gets, see dispatch_to_huey
+_background_slots = threading.BoundedSemaphore(BACKGROUND_THREADS)
+_lane = threading.local()
+
+
+class LaneWorker(Worker):
+    def loop(self, now=None):
+        _lane.any_job = _background_slots.acquire(blocking=False)
+        try:
+            super().loop(now)
+        finally:
+            if _lane.any_job:
+                _background_slots.release()
+
+
+def dequeue_for_lane():
+    storage = huey.storage
+    lowest = float("-inf") if getattr(_lane, "any_job", True) else LISTENER_PRIORITY
+    with storage.db(commit=True) as curs:
+        row = curs.execute(
+            "SELECT id, data FROM task WHERE queue = ? AND priority >= ? ORDER BY priority DESC, id LIMIT 1",
+            (storage.name, lowest)).fetchone()
+        if row and curs.execute("DELETE FROM task WHERE id = ?", (row[0],)).rowcount == 1:
+            return bytes(row[1])
+
+
+huey.storage.dequeue = dequeue_for_lane
+
+
 class MemoryAwareConsumer(Consumer):
     """مصرف‌کننده هوشمند با دیده‌بان حافظه برای بازیافت خودکار در صورت عبور از سقف مجاز"""
+    worker_class = LaneWorker
+
     def __init__(self, *args, max_memory_mb=350, **kwargs):
         super().__init__(*args, **kwargs)
         self.max_memory_mb = max_memory_mb
@@ -105,10 +140,10 @@ if __name__ == "__main__":
     logger.info("="*40 + "\n")
 
     try:
-        # ۳ worker thread: faster vault fill while staying under the Coolify memory cap.
         consumer = MemoryAwareConsumer(
             huey,
-            workers=3,
+            workers=BACKGROUND_THREADS + 1,
+            max_delay=1,  # an idle worker looks for new requests every second, not every ten
             worker_type='thread',
             check_worker_health=True,
             max_memory_mb=480

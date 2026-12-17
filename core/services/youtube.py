@@ -28,7 +28,27 @@ _POT_BASE_URLS = [
     'http://127.0.0.1:4416',
 ]
 
+class _ErrorLog:
+    """yt-dlp hides errors with ignoreerrors; keep them so a block can be recognised."""
+    def __init__(self):
+        self.lines = []
+
+    def debug(self, msg):
+        pass
+
+    info = warning = debug
+
+    def error(self, msg):
+        self.lines.append(str(msg))
+        logger.warning(f"[yt-dlp] {str(msg)[:200]}")
+
+    def has(self, text):
+        return any(text in line for line in self.lines)
+
+
 class YouTubeService:
+    _blocked_until = 0
+
     def __init__(self, download_sub_dir="yt_cache"):
         # مسیر دانلود در پوشه instance
         self.download_dir = os.path.join(Config.INSTANCE_PATH, download_sub_dir)
@@ -121,7 +141,8 @@ class YouTubeService:
         """Keep only candidates that are the requested song, best first."""
         kept = []
         for cand in candidates:
-            ok, score, _ = check_song(title, artist, duration, cand['title'], cand['artist'], cand['duration'])
+            ok, score, _ = check_song(title, artist, duration, cand['title'], cand['artist'], cand['duration'],
+                                      credit=cand.get('credit', 'length'))
             if ok:
                 kept.append((score, cand))
         return sorted(kept, key=lambda item: item[0], reverse=True)
@@ -138,6 +159,8 @@ class YouTubeService:
             'title': row.get('title') or '',
             'artist': ', '.join(a.get('name') or '' for a in row.get('artists') or []),
             'duration': self._seconds(row.get('duration_seconds') or row.get('duration')),
+            # "songs" come from the labels with real artist names; videos name the uploader.
+            'credit': 'artist' if kind == 'songs' else 'length',
         } for row in found if row.get('videoId')]
 
     @staticmethod
@@ -469,6 +492,13 @@ class YouTubeService:
                 yield cand['url'], cand
 
         async for source, cand in sources():
+            on_youtube = 'youtube.com' in source
+            # YouTube refuses this server's address as a whole: asking again for every
+            # copy only keeps the listener waiting. Try it again after a while.
+            if on_youtube and time.time() < YouTubeService._blocked_until:
+                request_log.step(f"skipped {source}: YouTube blocks this server")
+                continue
+            errors = _ErrorLog()
             # Leftovers of a failed attempt must not be mistaken for this one.
             self.cleanup(video_id=video_id)
             output_template = os.path.join(self.download_dir, f"{video_id}.%(ext)s")
@@ -480,6 +510,7 @@ class YouTubeService:
                 'quiet': True,
                 'no_warnings': True,
                 'ignoreerrors': True,
+                'logger': errors,
                 'nocheckcertificate': True,
                 'geo_bypass': True,
                 'socket_timeout': 5,
@@ -547,6 +578,8 @@ class YouTubeService:
                     if metadata:
                         self.apply_metadata_to_file(final_path, metadata)
                     return final_path
+                if on_youtube and errors.has('not a bot'):
+                    YouTubeService._blocked_until = time.time() + 600
                 request_log.step(f"download failed {source}")
             except Exception as e:
                 logger.warning(f"[-] Source failed [{source}]: {e}")

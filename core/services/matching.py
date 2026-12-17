@@ -128,8 +128,15 @@ def _version(title):
     return {word for word in _words(title) if word in _VERSION_WORDS}
 
 
-def check(want_title, want_artist, want_duration, got_title, got_artist, got_duration):
-    """Return (ok, score 0-100, short reason). Unknown details never count as proof."""
+def check(want_title, want_artist, want_duration, got_title, got_artist, got_duration, credit="artist"):
+    """Return (ok, score 0-100, short reason). Unknown details never count as proof.
+
+    credit says what to do when the file names another artist and the wanted one is
+    only in its title ("Zakaria (Sasy)" by Amard Band is a cover):
+      artist - refuse; the source names real artists (Spotify, Deezer, vault, bot files)
+      length - the name is an uploader; accept only the very same length
+      link   - the file answers this exact link; accept
+    """
     want_title, want_artist = _split_title(want_title, want_artist)
     if not is_known(want_title):
         return False, 0, "wanted title unknown"
@@ -150,6 +157,10 @@ def check(want_title, want_artist, want_duration, got_title, got_artist, got_dur
     artist_ok = any(_artist_in(name, got_text) for name in names)
     if names and not artist_ok:
         return False, 0, "different artist"
+
+    credited = not names or not is_known(got_artist) or any(_artist_in(name, got_artist) for name in names)
+    if not credited and (credit == "artist" or (credit == "length" and (diff is None or diff > 3))):
+        return False, 0, "by another artist"
 
     if _scripts_differ(want_title, got_title):
         strip = " ".join(_core(got_title, f"{want_artist} {got_artist or ''}"))
@@ -176,11 +187,9 @@ def check(want_title, want_artist, want_duration, got_title, got_artist, got_dur
     if diff is not None and diff > 45:
         return False, 0, f"length off by {int(diff)}s"
 
-    # The singer's own upload beats a stranger's, which may be a cover.
-    credited = not names or not is_known(got_artist) or any(_artist_in(name, got_artist) for name in names)
     score = 100 - min(extra, 4) * 5 - (0 if credited else 8) - (10 if diff is None else int(min(diff, 45)))
     return True, score, "ok"
 
 
-def is_same_song(*args):
-    return check(*args)[0]
+def is_same_song(*args, **kwargs):
+    return check(*args, **kwargs)[0]

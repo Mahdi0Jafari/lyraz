@@ -78,6 +78,12 @@ class TelegramLeechService:
     YOUTUBE_BOT_POOL = (
         ("@MusicsHuntersbot", False),
     )
+    # Both are built on Deezer, so a Deezer link is the recording they actually hold.
+    DEEZER_BOT_POOL = (
+        ("@deezload2bot", True),
+        ("@DeezerMusicBot", False),
+        ("@MusicsHuntersbot", False),
+    )
     PRIMARY_BOT = BOT_POOL[0][0]
     BACKUP_BOT = BOT_POOL[1][0]
     # First pass is long enough for a cached file. A fully silent pass gets
@@ -445,7 +451,7 @@ class TelegramLeechService:
         return title, performer, duration
 
     @classmethod
-    def _audio_matches(cls, message, title, artist, duration=None):
+    def _audio_matches(cls, message, title, artist, duration=None, credit="artist"):
         """(ok, reason): is this file the song we asked for?"""
         got_title, got_artist, got_duration = cls._file_details(message)
         if not is_known(title):
@@ -454,7 +460,7 @@ class TelegramLeechService:
             # Untagged file: only the length can speak for it.
             ok = bool(duration and got_duration and abs(duration - got_duration) <= 5)
             return ok, "untagged file"
-        ok, _, reason = check_song(title, artist, duration, got_title, got_artist, got_duration)
+        ok, _, reason = check_song(title, artist, duration, got_title, got_artist, got_duration, credit=credit)
         return ok, f"{got_title} / {got_artist} {got_duration}s: {reason}"
 
     @staticmethod
@@ -469,7 +475,7 @@ class TelegramLeechService:
 
     @staticmethod
     def parse_spotify_id(url):
-        if not url:
+        if not url or "deezer.com" in url:
             return None
         match = _SPOTIFY_TRACK_RE.search(url)
         return match.group(1) if match else None
@@ -481,6 +487,8 @@ class TelegramLeechService:
 
     @classmethod
     def _bot_pool_for(cls, media_url, youtube_id=None):
+        if "deezer.com" in (media_url or ""):
+            return cls.DEEZER_BOT_POOL
         # Pool follows the link we paste into bots. A Spotify campaign row often also
         # has a catalog youtube_id; that must NOT shrink the pool to Hunters-only,
         # or a Hunters Spotify rate-limit makes every rescue look instantly silent.
@@ -489,6 +497,10 @@ class TelegramLeechService:
             sticky = cls._sticky_spotify_bot
             if sticky:
                 pool.sort(key=lambda item: 0 if item[0] == sticky else 1)
+            # The only bot that serves YouTube links throttles Spotify use. Filling the
+            # vault must not spend what a waiting listener needs.
+            if not request_log.current():
+                pool = [item for item in pool if item[0] != "@MusicsHuntersbot"]
             return tuple(pool)
         if cls._is_youtube_media_url(media_url) or (youtube_id and not cls.parse_spotify_id(media_url)):
             return cls.YOUTUBE_BOT_POOL
@@ -499,13 +511,20 @@ class TelegramLeechService:
         return tuple(pool)
 
     @classmethod
-    def _bot_is_cooled(cls, bot_handle):
-        until = cls._bot_rate_limit_until.get(bot_handle, 0)
+    def _link_kind(cls, media_url):
+        if cls.parse_spotify_id(media_url):
+            return "spotify"
+        return "deezer" if "deezer.com" in (media_url or "") else "youtube"
+
+    @classmethod
+    def _bot_is_cooled(cls, bot_handle, kind="spotify"):
+        # Bots throttle per service: "too many Spotify links" says nothing about YouTube links.
+        until = cls._bot_rate_limit_until.get((bot_handle, kind), 0)
         return until > time.time()
 
     @classmethod
-    def _mark_bot_rate_limited(cls, bot_handle):
-        cls._bot_rate_limit_until[bot_handle] = time.time() + cls.RATE_LIMIT_COOLDOWN_SECONDS
+    def _mark_bot_rate_limited(cls, bot_handle, kind="spotify"):
+        cls._bot_rate_limit_until[(bot_handle, kind)] = time.time() + cls.RATE_LIMIT_COOLDOWN_SECONDS
 
     @classmethod
     def _spotify_bots_available(cls):
@@ -553,6 +572,8 @@ class TelegramLeechService:
         audio_msg = None
         used_bot = None
         bot_pool = cls._bot_pool_for(media_url, youtube_id)
+        youtube_url = cls._is_youtube_media_url(media_url)
+        kind = cls._link_kind(media_url)
 
         cls._is_user_busy = True
         try:
@@ -584,7 +605,8 @@ class TelegramLeechService:
                                     continue
                                 # Every file is checked, YouTube links included: the chat is
                                 # shared, so the newest file can belong to another request.
-                                accept, reason = cls._audio_matches(m, title, artist, duration)
+                                accept, reason = cls._audio_matches(
+                                    m, title, artist, duration, credit="link" if youtube_url else "artist")
                                 if accept:
                                     audio_msg = m
                                     used_bot = bot_handle
@@ -614,7 +636,6 @@ class TelegramLeechService:
 
                 # Keep failover controlled: avoid blasting all bots, but allow an extra
                 # fallback attempt when early bots are inconclusive.
-                youtube_url = cls._is_youtube_media_url(media_url)
                 attempt_cap = 1 if youtube_url else cls.MAX_SPOTIFY_BOT_ATTEMPTS
                 fallback_cap = 1 if youtube_url else min(len(bot_pool), cls.MAX_SPOTIFY_FALLBACK_ATTEMPTS)
                 attempts = 0
@@ -633,7 +654,8 @@ class TelegramLeechService:
                                 break
                         else:
                             break
-                    if cls._bot_is_cooled(bot_handle):
+                    # A listener's YouTube link has no other bot, so it is worth one quick ask.
+                    if cls._bot_is_cooled(bot_handle, kind) and not (kind == "youtube" and request_log.current()):
                         outcomes.append("cooled")
                         logger.info(f"[LeechEngine] Skipping {bot_handle}; still in cooldown window.")
                         continue
@@ -641,11 +663,11 @@ class TelegramLeechService:
                     outcome = await _take_audio(bot_handle, click_button)
                     request_log.step(f"{bot_handle}: {outcome}")
                     if outcome == "audio":
-                        if not youtube_url:
+                        if kind == "spotify":
                             cls._sticky_spotify_bot = bot_handle
                         break
                     if outcome == "rate_limited":
-                        cls._mark_bot_rate_limited(bot_handle)
+                        cls._mark_bot_rate_limited(bot_handle, kind)
                         if cls._sticky_spotify_bot == bot_handle:
                             cls._sticky_spotify_bot = None
                     outcomes.append(outcome)

@@ -40,7 +40,7 @@ async def on_post_init(application):
 
     try:
         from core.tasks import sync_vault_from_channel
-        asyncio.create_task(sync_vault_from_channel(application.bot))
+        asyncio.create_task(sync_vault_from_channel())
     except Exception as e:
         logger.error(f"Error in on_post_init vault sync: {e}")
 

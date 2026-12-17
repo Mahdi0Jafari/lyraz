@@ -398,117 +398,14 @@ async def deliver_audio_safe(local_bot, chat_id, track_row, title, artist, user_
                 logger.error(f"Self-healing failed: {heal_err}")
         raise send_err
 
-async def sync_vault_from_channel(bot=None):
-    """
-    موتور بازیابی خودکار و همگام‌سازی سریع مخزن تلگرام (Vault Auto-Sync)
-    پیام‌های کانال ذخیره‌سازی را اسکن کرده و دیتابیس را پر می‌کند تا در صورت
-    پاک شدن دیتابیس، حتی یک آهنگ هم نیاز به دانلود مجدد از یوتیوب نداشته باشد.
-    """
-    if not Config.STORAGE_CHANNEL_ID:
-        logger.warning("Vault sync skipped: STORAGE_CHANNEL_ID is not configured.")
-        return 0
-
-    channel_id = Config.STORAGE_CHANNEL_ID
-    local_bot = bot
-    should_close_bot = False
-    if not local_bot:
-        local_bot = get_bot_instance()
-        await local_bot.initialize()
-        should_close_bot = True
-
+async def sync_vault_from_channel(full=False):
+    """Bring songs of the storage channel back into the database. See core/services/vault_sync.py"""
+    from core.services import vault_sync
     try:
-        def get_max_mid():
-            with sqlite3.connect(Config.DATABASE_URI) as conn:
-                res = conn.execute("SELECT MAX(storage_message_id) FROM tracks").fetchone()
-                return res[0] if res and res[0] else Config.MIN_STORAGE_MESSAGE_ID
-
-        start_mid = await asyncio.to_thread(get_max_mid)
-        if not start_mid or start_mid < Config.MIN_STORAGE_MESSAGE_ID:
-            start_mid = Config.MIN_STORAGE_MESSAGE_ID
-
-        logger.info(f"🔄 Starting Vault Auto-Sync from message ID: {start_mid}")
-        current_mid = start_mid + 1 if start_mid > Config.MIN_STORAGE_MESSAGE_ID else Config.MIN_STORAGE_MESSAGE_ID
-        synced_count = 0
-        batch_size = 15
-        consecutive_empty_batches = 0
-
-        async def check_msg(mid):
-            try:
-                fwd = await local_bot.forward_message(chat_id=channel_id, from_chat_id=channel_id, message_id=mid)
-                meta = None
-                if fwd and fwd.audio:
-                    caption = fwd.caption or ''
-                    if any(sig in caption for sig in [Config.VAULT_SIGNATURE, '#lyraz_vault', '#lyraz_verified_vault_2026']):
-                        yt_match = re.search(r'🆔 YT: ([^\s]+)', caption)
-                        if yt_match:
-                            vid = yt_match.group(1).strip()
-                            audio = fwd.audio
-                            actual_bitrate = int(Config.AUDIO_QUALITY if hasattr(Config, 'AUDIO_QUALITY') else 192)
-                            meta = (
-                                audio.file_unique_id,
-                                audio.file_id,
-                                audio.title or 'Unknown Track',
-                                audio.performer or 'Unknown Artist',
-                                audio.duration or 0,
-                                audio.file_size or 0,
-                                audio.thumbnail.file_id if audio.thumbnail else None,
-                                vid,
-                                actual_bitrate,
-                                mid
-                            )
-                if fwd:
-                    try:
-                        await local_bot.delete_message(chat_id=channel_id, message_id=fwd.message_id)
-                    except Exception:
-                        pass
-                return meta
-            except Exception:
-                return None
-
-        while consecutive_empty_batches < 2 and current_mid < start_mid + 2000:
-            batch_mids = list(range(current_mid, current_mid + batch_size))
-            results = await asyncio.gather(*[check_msg(m) for m in batch_mids])
-            valid_tracks = [r for r in results if r is not None]
-
-            if valid_tracks:
-                consecutive_empty_batches = 0
-                sql = """
-                    INSERT INTO tracks (file_unique_id, file_id, title, performer, duration, file_size, thumb_id, youtube_id, bitrate, storage_message_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(youtube_id) DO UPDATE SET 
-                        file_unique_id=excluded.file_unique_id,
-                        file_id=excluded.file_id,
-                        title=excluded.title,
-                        performer=excluded.performer,
-                        duration=excluded.duration,
-                        file_size=excluded.file_size,
-                        thumb_id=excluded.thumb_id,
-                        bitrate=excluded.bitrate,
-                        storage_message_id=excluded.storage_message_id
-                """
-                def save_batch():
-                    with sqlite3.connect(Config.DATABASE_URI) as conn:
-                        conn.executemany(sql, valid_tracks)
-                        conn.commit()
-                await asyncio.to_thread(save_batch)
-                synced_count += len(valid_tracks)
-            else:
-                consecutive_empty_batches += 1
-
-            current_mid += batch_size
-
-        logger.info(f"✅ Vault Auto-Sync completed: {synced_count} tracks synchronized into database.")
-        return synced_count
-
+        return await vault_sync.sync(full=full)
     except Exception as e:
         logger.error(f"Error during vault sync: {e}")
         return 0
-    finally:
-        if should_close_bot and local_bot:
-            try:
-                await local_bot.shutdown()
-            except Exception:
-                pass
 
 async def process_auto_broadcast(local_bot, file_id, title, artist, user_first_name):
     """
@@ -806,6 +703,30 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
                         logger.warning(f"Failed to forward leeched track to user: {send_err}")
                 return True
 
+            async def fetch_by_lookup():
+                """The same recording on Deezer, then Spotify: links the bots can always serve."""
+                from core.services.song_links import find_links
+                length = duration or rich_metadata.get('duration')
+                if not length and leech_youtube_id:
+                    length = await asyncio.to_thread(yt_service._known_duration, leech_youtube_id)
+                links = find_links(final_title, final_artist, length, spotify_url)
+                while True:
+                    service, link = await asyncio.to_thread(next, links, (None, None))
+                    if not link:
+                        return None
+                    request_log.step(f"{service} lookup: {link}")
+                    fetched = await fetch_from_bots(link, leech_youtube_id)
+                    if fetched:
+                        return fetched
+
+            # A waiting listener gets the sure source first. Vault filling keeps its old
+            # order, so it does not use up the bots the listeners depend on.
+            listener_waits = bool(request_log.current()) and not spotify_url
+            if listener_waits:
+                fetched = await fetch_by_lookup()
+                if fetched:
+                    return fetched
+
             if leech_media_url:
                 fetched = await fetch_from_bots(leech_media_url, leech_youtube_id)
                 if fetched:
@@ -824,17 +745,10 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
             # ۳. دانلود از یوتیوب یا ساندکلاد و تزریق متادیتا با Mutagen
             path = await yt_service.download(video_id, quality=effective_quality, metadata=rich_metadata)
             
-            if not path and not spotify_url:
-                # Last source: the same song on Spotify opens the full bot pool.
-                from core.services.spotify_extractor import spotify_extractor
-                spotify_match = await asyncio.to_thread(
-                    spotify_extractor.find_track_url, final_title, final_artist, file_duration
-                )
-                request_log.step(f"spotify lookup: {spotify_match or 'none'}")
-                if spotify_match:
-                    fetched = await fetch_from_bots(spotify_match)
-                    if fetched:
-                        return fetched
+            if not path and not listener_waits:
+                fetched = await fetch_by_lookup()
+                if fetched:
+                    return fetched
 
             if not path:
                 request_log.finish("failed")
@@ -1122,7 +1036,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
 
     if await asyncio.to_thread(check_db_empty):
         logger.info("Database empty on batch start. Running fast Vault Auto-Sync from channel...")
-        await sync_vault_from_channel(local_bot)
+        await sync_vault_from_channel()
 
     # ۲. صف تحویل لحظه‌ای (Ready-First Delivery Queue)
     # ترک‌ها به محض آماده شدن ارسال می‌شوند تا ابتدای پخش پشت ترک‌های کند صف گیر نکند.

@@ -1,5 +1,6 @@
 # core/services/spotify_extractor.py
 
+import re
 import os
 import base64
 import time
@@ -112,6 +113,21 @@ class SpotifyExtractorService:
                 "spotify_url": (a.get("external_urls") or {}).get("spotify")
             })
         return artists
+
+    def track_isrc(self, url):
+        """The recording's ISRC for a Spotify track link, or None."""
+        found = re.search(r"track[/:]([a-zA-Z0-9]+)", url or "")
+        token = self.get_access_token() if found else None
+        if not token:
+            return None
+        try:
+            resp = self.session.get(f"{API_BASE}/tracks/{found.group(1)}",
+                                    headers={"Authorization": f"Bearer {token}"}, timeout=6)
+            resp.raise_for_status()
+            return (resp.json().get("external_ids") or {}).get("isrc")
+        except Exception as e:
+            logger.warning(f"Spotify ISRC lookup failed: {e}")
+            return None
 
     def find_track_url(self, title, artist, duration=None):
         """Spotify link of exactly this song, or None. One quick try: a user is waiting."""
