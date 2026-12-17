@@ -15,7 +15,8 @@ from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 
 from core.config import Config
-from core.services import request_log
+from core.services import repair, request_log
+from core.services.repair import WHOLE
 from core.services.youtube import YouTubeService
 from core.services.spotify_official import spotify_keyless 
 from core.services.soundcloud import soundcloud_service 
@@ -1341,17 +1342,17 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 existing = None
                 if youtube_id:
                     existing = conn.execute(
-                        "SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL",
+                        f"SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL AND {WHOLE}",
                         (youtube_id,),
                     ).fetchone()
                 if not existing and spotify_id:
                     existing = conn.execute(
-                        "SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL", 
+                        f"SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL AND {WHOLE}", 
                         (spotify_id,)
                     ).fetchone()
                 if not existing and clean_title and clean_performer:
                     existing = conn.execute(
-                        "SELECT * FROM tracks WHERE LOWER(title) = ? AND LOWER(performer) = ? AND storage_message_id IS NOT NULL LIMIT 1",
+                        f"SELECT * FROM tracks WHERE LOWER(title) = ? AND LOWER(performer) = ? AND storage_message_id IS NOT NULL AND {WHOLE} LIMIT 1",
                         (clean_title.lower(), clean_performer.lower())
                     ).fetchone()
 
@@ -1393,11 +1394,13 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
             thumb = getattr(audio, 'thumbnail', None)
             thumb_file_id = thumb.file_id if thumb else None
             with sqlite3.connect(Config.DATABASE_URI) as conn:
+                # Queues and playlists point to the id, so a replaced file keeps it.
                 conn.execute("""
                     INSERT OR REPLACE INTO tracks 
-                    (file_unique_id, file_id, title, performer, duration, file_size, thumb_id, youtube_id, spotify_id, bitrate, storage_message_id, is_tagged)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 320, ?, 1)
+                    (id, file_unique_id, file_id, title, performer, duration, file_size, thumb_id, youtube_id, spotify_id, bitrate, storage_message_id, is_tagged)
+                    VALUES ((SELECT id FROM tracks WHERE youtube_id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, 320, ?, 1)
                 """, (
+                    vault_youtube_id,
                     audio.file_unique_id,
                     audio.file_id,
                     clean_title,
@@ -1524,13 +1527,16 @@ async def vault_repair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔️ Access restricted to administrator.")
         return
 
-    from scripts.vault_repair import get_status_summary, scan_mismatches
-
     args = context.args or []
     if args and args[0].lower() in ['start', 'run', 'scan']:
-        await update.message.reply_text("🔍 Scanning database and queuing repair jobs...")
-        new_count = await asyncio.to_thread(scan_mismatches)
-        await update.message.reply_text(f"🚀 Started repair process! {new_count} total suspicious tracks indexed.\nUse /repair or /vault_status to monitor progress.")
+        added = await asyncio.to_thread(repair.scan)
+        await update.message.reply_text(f"🔍 Checked the whole vault: {added} new broken songs found. They are repaired in the background.")
+        return
+
+    elif args and args[0].lower() in ['pause', 'resume']:
+        resume = args[0].lower() == 'resume'
+        await asyncio.to_thread(repair.set_enabled, resume)
+        await update.message.reply_text("▶️ Automatic repair is on." if resume else "⏸ Automatic repair is paused.")
         return
 
     elif args and args[0].lower() in ['lyrics', 'lrc']:
@@ -1551,25 +1557,25 @@ async def vault_repair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"🧹 Successfully cleared {deleted_count} recently cached tracks from database.\nThey will be re-downloaded with authentic covers and ID3v2.3 lyrics on next user request!")
         return
 
-    s = await asyncio.to_thread(get_status_summary)
-    if s['total'] == 0:
-        await asyncio.to_thread(scan_mismatches)
-        s = await asyncio.to_thread(get_status_summary)
+    await update.message.reply_text(repair_report(await asyncio.to_thread(repair.summary)), parse_mode=ParseMode.HTML)
 
-    filled = max(0, min(10, int(s['percent'] / 10)))
-    bar = "█" * filled + "░" * (10 - filled)
 
-    msg = (
-        f"🛠 *Vault repair*\n\n"
-        f"📦 To fix: `{s['total']}`\n"
-        f"✅ Fixed: `{s['completed']}` ({s['percent']}%)\n"
-        f"⏳ Waiting or running: `{s['in_progress']}`\n"
-        f"❌ Failed: `{s['failed']}`\n\n"
-        f"`[{bar}]` *{s['percent']}%*\n\n"
-        f"_Runs in the background at low priority, so user downloads always go first._\n\n"
-        f"• `/repair`: show progress\n"
-        f"• `/repair start`: scan again and refill the repair queue\n"
-        f"• `/repair lyrics`: fetch missing lyrics from LRCLIB\n"
-        f"• `/repair purge_recent`: clear songs cached in the last 24 hours"
-    )
-    await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+def repair_report(summary):
+    lines = ["🛠 <b>Vault repair</b>" + ("" if summary['enabled'] else " (paused)")]
+    names = {'short': '✂️ Cut songs (30 second previews)', 'big': '📦 Songs too big for the site'}
+    for problem, name in names.items():
+        counts = summary['counts'][problem]
+        lines.append(
+            f"\n<b>{name}</b>\n✅ Repaired: {counts.get('fixed', 0)}\n⏳ Waiting: {counts.get('pending', 0)}"
+            f"\n❌ No good copy found: {counts.get('failed', 0)}")
+    if summary['recent']:
+        lines.append("\n<b>Last repaired</b>")
+        lines += [f"• {html.escape(str(r['title']))} – {html.escape(str(r['performer']))} ({html.escape(str(r['note']))})"
+                  for r in summary['recent']]
+    lines.append(
+        "\nRuns by itself every few minutes. Songs somebody tries to play go first.\n"
+        "• /repair start: check the whole vault now\n"
+        "• /repair pause or /repair resume\n"
+        "• /repair lyrics: fetch missing lyrics\n"
+        "• /repair purge_recent: clear songs cached in the last 24 hours")
+    return "\n".join(lines)

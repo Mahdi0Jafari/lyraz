@@ -575,8 +575,10 @@
         </section>
     </footer>
 
-    <script src="{{ url_for('static', filename='js/lyrics.js') }}?v=5.0"></script>
-    <script type="module" src="{{ url_for('static', filename='js/player.js') }}?v=5.0"></script>
+    <div id="notice" role="status" class="fixed top-5 inset-x-4 mx-auto max-w-sm z-[130] rounded-2xl bg-black/90 border border-white/10 px-4 py-3 text-sm text-center text-white transition-opacity duration-300 opacity-0 pointer-events-none"></div>
+
+    <script src="{{ url_for('static', filename='js/lyrics.js') }}?v=5.1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/player.js') }}?v=5.1"></script>
     
     <script>
         if(typeof isLyricsViewActive !== 'undefined') { isLyricsViewActive = true; }

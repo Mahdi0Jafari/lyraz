@@ -115,7 +115,7 @@ def clean_stale_backlog():
                     try:
                         task_obj = huey.serializer.deserialize(data)
                         tname = getattr(task_obj, 'name', '')
-                        if 'check_autopilot_tick' in tname or 'check_crawler_schedule' in tname:
+                        if any(name in tname for name in ('check_autopilot_tick', 'check_crawler_schedule', 'repair_vault')):
                             stale_periodic_ids.append(tid)
                     except Exception:
                         pass

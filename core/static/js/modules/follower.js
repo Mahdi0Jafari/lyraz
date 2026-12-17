@@ -2,8 +2,8 @@
 // Plays what the server says, when the server says. This player never decides anything for the Hub:
 // it works out where the song should be right now and keeps its own audio there.
 
-import { serverNow } from './clock.js?v=5.0';
-import { slots, loadSlot, outputLatency, resumeContext } from './audio.js?v=5.0';
+import { serverNow } from './clock.js?v=5.1';
+import { slots, loadSlot, outputLatency, resumeContext } from './audio.js?v=5.1';
 
 const TICK = 250;
 const JUMP_ABOVE = 0.25;     // seconds off: move the playhead
@@ -30,7 +30,7 @@ export function positionAt(state, now) {
     return state.item.duration ? Math.min(position, state.item.duration) : position;
 }
 
-export function createFollower({ onSong, onTick, onBlocked, onSongEnd, onLength, canPreload }) {
+export function createFollower({ onSong, onTick, onBlocked, onSongEnd, onLength, onBroken, canPreload }) {
     let state = null;
     let joined = false;
     let pausedHere = false;
@@ -193,6 +193,10 @@ export function createFollower({ onSong, onTick, onBlocked, onSongEnd, onLength,
                 onLength(item, slot.el.duration);
             }
             tick();
+        });
+        slot.el.addEventListener('error', () => {
+            const item = [state?.item, state?.next].find(i => i && i.file_unique_id === slot.failed);
+            if (item && !slot.key && navigator.onLine) onBroken(item);
         });
     }
     setInterval(tick, TICK);

@@ -221,7 +221,8 @@ def init_db():
                 ('userbot_session_string', 'TEXT', 'NULL'),
                 ('userbot_first_name', 'TEXT', 'NULL'),
                 ('userbot_username', 'TEXT', 'NULL'),
-                ('userbot_enabled', 'BOOLEAN', '0')
+                ('userbot_enabled', 'BOOLEAN', '0'),
+                ('repair_enabled', 'BOOLEAN', '1')
             ]:
                 try:
                     c.execute(f"ALTER TABLE settings ADD COLUMN {col} {col_type} DEFAULT {default_val}")
@@ -237,6 +238,10 @@ def init_db():
                 source TEXT,
                 updated_at INTEGER
             )''')
+
+            # Broken songs and their repair
+            from core.services.repair import create_tables
+            create_tables(conn)
 
             # 8. Dynamic Spotify Radar Categories Table
             c.execute('''CREATE TABLE IF NOT EXISTS radar_categories (

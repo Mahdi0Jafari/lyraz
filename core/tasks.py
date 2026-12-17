@@ -19,8 +19,9 @@ from telegram.constants import ParseMode
 from telegram.request import HTTPXRequest
 
 from core.config import Config
-from core.services import request_log
+from core.services import repair, request_log
 from core.services.hub_auth import internal_headers
+from core.services.matching import PREVIEW_SECONDS
 from core.services.youtube import YouTubeService
 from core.services.bot.database import bot_db_exec, get_user_id
 from core.services.metadata import metadata_service
@@ -76,7 +77,7 @@ def notify_web_bridge(data_dict):
     except Exception as e:
         logger.error(f"Bridge notification failed: {e}")
 
-async def upload_to_telegram(local_bot, file_path, title, artist, video_id, cover_bytes=None, duration=None, retries=5):
+async def upload_to_telegram(local_bot, file_path, title, artist, video_id, cover_bytes=None, duration=None, retries=5, caption=None):
     """آپلود فایل دانلود شده به کانال آرشیو تلگرام و دریافت File ID به همراه تامنیل و شناسه پیام کانال با مکانیزم ضد FloodWait"""
     if not Config.STORAGE_CHANNEL_ID:
         raise Exception("STORAGE_CHANNEL_ID is not set in env vars.")
@@ -107,7 +108,7 @@ async def upload_to_telegram(local_bot, file_path, title, artist, video_id, cove
     for attempt in range(retries):
         try:
             with open(file_path, 'rb') as f:
-                caption = (
+                caption = caption or (
                     f"🎵 Lyraz Cloud Vault\n"
                     f"🏷 Sig: {Config.VAULT_SIGNATURE}\n"
                     f"🆔 YT: {video_id}\n"
@@ -572,6 +573,8 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
 
     try:
         # ۱. تثبیت عنوان و خواننده اصلی (اگر از قبل مشخص است، قفل می‌شود و نباید تغییر کند)
+        if duration and str(video_id).startswith('sc_') and duration <= PREVIEW_SECONDS:
+            duration = None  # SoundCloud states the length of the preview, not of the song
         is_known_title = bool(title and title not in ['Unknown Track', 'YouTube Track'])
         is_known_artist = bool(artist and artist not in ['Unknown', 'Unknown Artist'])
 
@@ -598,7 +601,7 @@ async def _async_logic(video_id, title, artist, user_id, user_first_name, sessio
         try:
             with sqlite3.connect(Config.DATABASE_URI) as conn:
                 conn.row_factory = sqlite3.Row
-                c_row = conn.execute("SELECT * FROM tracks WHERE youtube_id = ?", (video_id,)).fetchone()
+                c_row = conn.execute(f"SELECT * FROM tracks WHERE youtube_id = ? AND {repair.WHOLE}", (video_id,)).fetchone()
                 if c_row:
                     cached_track = dict(c_row)
         except Exception as c_err:
@@ -1224,7 +1227,7 @@ async def _async_batch_logic(tracks, playlist_name, cover_url, user_id, user_fir
                     def check_cache():
                         with sqlite3.connect(Config.DATABASE_URI) as conn:
                             conn.row_factory = sqlite3.Row
-                            cur = conn.execute("SELECT * FROM tracks WHERE youtube_id=?", (vid,))
+                            cur = conn.execute(f"SELECT * FROM tracks WHERE youtube_id = ? AND {repair.WHOLE}", (vid,))
                             return cur.fetchone()
 
                     cached_row = await asyncio.to_thread(check_cache)
@@ -1499,3 +1502,23 @@ def check_autopilot_tick():
         logger.error(f"Error in check_autopilot_tick: {e}")
     finally:
         _AUTOPILOT_LOCK.release()
+
+
+# ==========================================
+# 🛠 VAULT REPAIR
+# ==========================================
+
+_REPAIR_LOCK = threading.Lock()
+
+# Above vault filling (8), so a long queue cannot starve it; below everything people wait for.
+@huey.periodic_task(crontab(minute='*/3'), priority=9, expires=170)
+def repair_vault():
+    """Find songs that are cut or cannot be played on the site and repair a few of them."""
+    if not _REPAIR_LOCK.acquire(blocking=False):
+        return
+    try:
+        _run_coro_cleanly(repair.run(get_bot_instance()))
+    except Exception as e:
+        logger.error(f"Error in repair_vault: {e}", exc_info=True)
+    finally:
+        _REPAIR_LOCK.release()

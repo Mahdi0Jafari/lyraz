@@ -1,5 +1,5 @@
 // modules/ui.js
-import { state } from './state.js?v=5.0';
+import { state } from './state.js?v=5.1';
 
 // کش کردن المنت‌ها
 export const elements = {
@@ -345,6 +345,15 @@ export function showListening({ status, host, joined, pausedHere, waiting }) {
     button.classList.toggle('text-black', !listening);
     button.classList.toggle('bg-white/10', listening);
     button.classList.toggle('text-white', listening);
+}
+
+let noticeTimer = null;
+export function notify(text) {
+    const box = document.getElementById('notice');
+    box.textContent = text;
+    box.classList.remove('opacity-0');
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => box.classList.add('opacity-0'), 5000);
 }
 
 export function showVolume(value, muted) {

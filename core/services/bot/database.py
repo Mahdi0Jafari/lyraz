@@ -4,6 +4,7 @@ import sqlite3
 import logging
 import threading
 from core.config import Config
+from core.services.repair import WHOLE
 
 logger = logging.getLogger(__name__)
 
@@ -368,7 +369,7 @@ def get_track_by_youtube_id(video_id):
     conn = get_db_connection()
     if not conn: return None
     try:
-        row = conn.execute("SELECT * FROM tracks WHERE youtube_id = ?", (video_id,)).fetchone()
+        row = conn.execute(f"SELECT * FROM tracks WHERE youtube_id = ? AND {WHOLE}", (video_id,)).fetchone()
         return dict(row) if row else None
     except sqlite3.Error as e:
         logger.error(f"Get Track Error: {e}")
@@ -381,7 +382,7 @@ def get_track_by_spotify_id(spotify_id):
     conn = get_db_connection()
     if not conn: return None
     try:
-        row = conn.execute("SELECT * FROM tracks WHERE spotify_id = ?", (spotify_id,)).fetchone()
+        row = conn.execute(f"SELECT * FROM tracks WHERE spotify_id = ? AND {WHOLE}", (spotify_id,)).fetchone()
         return dict(row) if row else None
     except sqlite3.Error as e:
         logger.error(f"Get Track by Spotify Error: {e}")

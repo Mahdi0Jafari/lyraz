@@ -1,5 +1,5 @@
 // modules/network.js
-import { state } from './state.js?v=5.0';
+import { state } from './state.js?v=5.1';
 
 let sseConnection = null;
 let authConnection = null;
@@ -186,6 +186,7 @@ async function post(path, body) {
 }
 
 export const reportReady = () => post('/api/playback/ready', {});
+export const reportBroken = (itemId) => post('/api/playback/broken', { item_id: itemId });
 export const reportLength = (itemId, seconds) => post('/api/playback/length', { item_id: itemId, seconds });
 
 // ==========================================

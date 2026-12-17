@@ -31,6 +31,14 @@ ABANDONED_AFTER = 90
 _measured = {}
 MAX_LENGTH_CORRECTION = 20
 
+# file_unique_id -> time until which a song that could not be played is passed over
+_broken = {}
+BROKEN_FOR = 600
+
+
+def is_broken(item):
+    return _broken.get(item['file_unique_id'], 0) > time.time()
+
 
 class Hub:
     def __init__(self, db, token):
@@ -93,19 +101,20 @@ class Hub:
 
     def pick_next(self, skip=False):
         """Song after the current one. `skip`: the owner pressed Next, which overrides repeat-one."""
-        if not self.items:
+        items = [i for i in self.items if not is_broken(i)]
+        if not items:
             return None
         current_id = self.current['item_id'] if self.current else 0
-        if self.repeat == 'one' and not skip and self.current:
+        if self.repeat == 'one' and not skip and self.current in items:
             return self.current
         if self.shuffle:
-            others = [i for i in self.items if i['item_id'] != current_id]
+            others = [i for i in items if i['item_id'] != current_id]
             pool = [i for i in others if not i['is_played']]
             if not pool and self.repeat != 'off':
-                pool = others or self.items
+                pool = others or items
             return random.choice(pool) if pool else None
-        after = next((i for i in self.items if i['item_id'] > current_id), None)
-        return after or (self.items[0] if self.repeat != 'off' else None)
+        after = next((i for i in items if i['item_id'] > current_id), None)
+        return after or (items[0] if self.repeat != 'off' else None)
 
     def refresh_next(self, keep=True):
         """Next song is decided ahead of time, so all players preload the same one."""
@@ -248,7 +257,8 @@ def _play(hub, now, payload):
     if hub.status == 'paused':
         hub.status, hub.anchor = 'playing', now + LEAD_READY
         return True
-    item = hub.current or next((i for i in hub.items if not i['is_played']), hub.items[0])
+    items = [i for i in hub.items if not is_broken(i)] or hub.items
+    item = hub.current or next((i for i in items if not i['is_played']), items[0])
     hub.start(item, now + LEAD_LOAD)
     return True
 
@@ -382,6 +392,28 @@ def listener_ready(token):
         if hub.status != 'stop' or not (hub.current or any(not i['is_played'] for i in hub.items)):
             return False
         return _play(hub, now, None)
+    return _change(token, action)
+
+
+def skip_broken(token, item_id):
+    """The current or next song cannot be played (the caller made sure of that): go on without it."""
+    def action(hub, now):
+        item = hub.find(item_id)
+        if not item or item_id not in (hub.next_id, hub.current and hub.current['item_id']):
+            return False
+        logger.warning(f"Hub {token}: '{item['title']}' cannot be played and is skipped")
+        if len(_broken) > 5000:
+            _broken.clear()
+        _broken[item['file_unique_id']] = now + BROKEN_FOR
+        if item is not hub.current:
+            hub.refresh_next(keep=False)
+        else:
+            following = hub.pick_next(skip=True)
+            if following:
+                hub.start(following, now + LEAD_LOAD, status=hub.status)
+            else:
+                hub.stop()
+        return True
     return _change(token, action)
 
 

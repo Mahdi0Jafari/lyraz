@@ -3,13 +3,13 @@
  * In a Hub with an owner this page only follows: the owner controls it from Telegram (see follower.js).
  * In a public artist Hub every visitor controls their own player (see solo.js).
  */
-import { state } from './modules/state.js?v=5.0';
-import { syncClock, resetClock } from './modules/clock.js?v=5.0';
-import { unlockAudio, setVolume } from './modules/audio.js?v=5.0';
-import { createFollower } from './modules/follower.js?v=5.0';
-import { createSolo } from './modules/solo.js?v=5.0';
-import * as UI from './modules/ui.js?v=5.0';
-import * as Network from './modules/network.js?v=5.0';
+import { state } from './modules/state.js?v=5.1';
+import { syncClock, resetClock } from './modules/clock.js?v=5.1';
+import { unlockAudio, setVolume } from './modules/audio.js?v=5.1';
+import { createFollower } from './modules/follower.js?v=5.1';
+import { createSolo } from './modules/solo.js?v=5.1';
+import * as UI from './modules/ui.js?v=5.1';
+import * as Network from './modules/network.js?v=5.1';
 
 const STATE_POLL = 20000;
 
@@ -139,6 +139,12 @@ function openFollower(first) {
         // Spread out, so all players of a Hub don't ask at the same instant
         onSongEnd: () => setTimeout(refreshState, 700 + Math.random() * 1500),
         onLength: (item, seconds) => Network.reportLength(item.item_id, seconds),
+        async onBroken(item) {
+            const answer = await Network.reportBroken(item.item_id);
+            if (!answer?.skipped) return;
+            UI.notify(`“${item.title}” can't be played right now, so it was skipped.`);
+            refreshState();
+        },
         canPreload: Network.isNetworkFavorableForPreload
     });
     follower.setExtraDelay(myDelay / 1000);
@@ -185,7 +191,10 @@ function openSolo() {
         onTick: showPosition,
         onPlaying(playing) { UI.updatePlayBtn(playing); setPlaybackState(playing); },
         onBlocked: showJoinModal,
-        onModes: UI.updateControlButtons
+        onModes: UI.updateControlButtons,
+        onBroken: (track, goesOn) => UI.notify(goesOn
+            ? `“${track.title}” can't be played right now, so it was skipped.`
+            : "These songs can't be played right now. Try again in a few minutes.")
     });
     UI.updateControlButtons(false, 'all');
     window.seekToTime = solo.seek;  // lyric lines become clickable

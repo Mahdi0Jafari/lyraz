@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 # 🔥 استفاده از سرویس مرکزی متادیتا به جای کدهای تکراری
 from core.services.metadata import metadata_service
-from core.services import playback
+from core.services import playback, repair
 
 stream_bp = Blueprint('stream', __name__)
 logger = logging.getLogger(__name__)
@@ -31,6 +31,13 @@ adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=50, pool_maxs
 http_session = requests.Session()
 http_session.mount("https://", adapter)
 http_session.mount("http://", adapter)
+
+# Telegram can take 15 seconds to prepare a file nobody asked for lately. Asking again starts the wait
+# anew, so a slow answer is waited for and only a failed connection is retried.
+telegram_api = requests.Session()
+telegram_api.mount("https://", HTTPAdapter(
+    max_retries=Retry(total=2, read=0, status=0, backoff_factor=0.2), pool_connections=50, pool_maxsize=50))
+FAILED_LINKS = {}  # file_id -> time until which Telegram is not asked again
 
 
 # ==========================================
@@ -74,19 +81,26 @@ def get_tg_link(file_id, track_row=None):
             return cached['url']
         else: 
             del LINK_CACHE[file_id]
+    if current_time < FAILED_LINKS.get(file_id, 0):
+        return None
 
     url = f"https://api.telegram.org/bot{Config.BOT_TOKEN}/getFile?file_id={file_id}"
     try:
-        res = http_session.get(url, timeout=4.0).json()
+        res = telegram_api.get(url, timeout=(4, 25)).json()
         if res.get('ok'):
             file_path = res['result']['file_path']
             download_url = f"https://api.telegram.org/file/bot{Config.BOT_TOKEN}/{file_path}"
             LINK_CACHE[file_id] = {'url': download_url, 'expire': current_time + CACHE_DURATION}
             return download_url
-        elif not res.get('ok') and track_row:
+        reason = res.get('description', '')
+        logger.warning(f"Telegram gives no link for {file_id}: {reason}")
+        if 'too big' in reason:
+            if track_row:
+                repair.want(get_db(), track_row)
+        elif track_row:
             storage_msg_id = track_row['storage_message_id'] if ('storage_message_id' in track_row.keys() and track_row['storage_message_id']) else None
             if storage_msg_id and Config.STORAGE_CHANNEL_ID:
-                logger.warning(f"Telegram getFile failed for {file_id}. Attempting self-heal via storage msg {storage_msg_id}...")
+                logger.info(f"Attempting self-heal via storage msg {storage_msg_id}...")
                 fwd_url = f"https://api.telegram.org/bot{Config.BOT_TOKEN}/forwardMessage"
                 fwd_res = http_session.post(
                     fwd_url,
@@ -114,8 +128,39 @@ def get_tg_link(file_id, track_row=None):
                             pass
                         return get_tg_link(new_file_id)
     except Exception as e:
-        logger.error(f"Telegram API Error: {e}")
+        logger.error(f"Telegram API Error: {type(e).__name__} for {file_id}")  # the full text holds the bot token
+    if len(FAILED_LINKS) > 5000:
+        FAILED_LINKS.clear()
+    FAILED_LINKS[file_id] = time.time() + 20
     return None
+
+
+def get_audio_link(track):
+    """Link to the file the site plays: the smaller copy if Telegram does not give us the original."""
+    db = get_db()
+    copy = db.execute("SELECT file_id FROM stream_copies WHERE file_unique_id = ?", (track['file_unique_id'],)).fetchone()
+    if copy:
+        return get_tg_link(copy['file_id'])
+    if (track['file_size'] or 0) > repair.WEB_LIMIT:
+        repair.want(db, track)  # there is no copy yet: make it next
+    return get_tg_link(track['file_id'], track_row=track)
+
+
+def is_playable(track):
+    """Really ask Telegram for the first bytes. A link that stopped working is replaced once."""
+    for _ in range(2):
+        link = get_audio_link(track)
+        if not link:
+            return False
+        try:
+            with http_session.get(link, headers={'Range': 'bytes=0-1'}, stream=True, timeout=(4, 20)) as res:
+                if res.status_code in (200, 206):
+                    return True
+        except RequestException:
+            pass
+        for file_id in [key for key, cached in LINK_CACHE.items() if cached['url'] == link]:
+            del LINK_CACHE[file_id]
+    return False
 
 
 # ==========================================
@@ -151,7 +196,12 @@ def resolve_track(identifier):
         if track:
             return track
 
-    return None
+    # A repaired song got a new file; links to the old one keep working
+    return db.execute("""
+        SELECT t.id, t.file_id, t.file_unique_id, t.file_size, t.title, t.performer, t.storage_message_id, t.youtube_id, t.thumb_id, t.duration
+        FROM track_repairs r JOIN tracks t ON t.id = r.track_id
+        WHERE r.bad_unique_id = ?
+    """, (str(identifier),)).fetchone()
 
 
 @stream_bp.route('/stream/warmup/<unique_id>')
@@ -160,7 +210,7 @@ def warmup_link(unique_id):
     try:
         track = resolve_track(unique_id)
         if track:
-            link = get_tg_link(track['file_id'], track_row=track)
+            link = get_audio_link(track)
             if link:
                 return jsonify({"status": "warmed", "unique_id": track['file_unique_id']})
         return jsonify({"status": "failed"}), 404
@@ -174,8 +224,8 @@ def audio(unique_id):
     track = resolve_track(unique_id)
     if not track: return "Track Not Found", 404
     
-    link = get_tg_link(track['file_id'], track_row=track)
-    if not link: return "Link Error", 500
+    link = get_audio_link(track)
+    if not link: return "Link Error", 503
 
     headers = {}
     if 'Range' in request.headers: 
@@ -201,9 +251,6 @@ def audio(unique_id):
         for h in safe_headers:
             if h in req.headers: response.headers[h] = req.headers[h]
         
-        if req.status_code == 200 and 'Content-Length' not in response.headers and track['file_size']:
-             response.headers['Content-Length'] = track['file_size']
-
         response.headers['X-Accel-Buffering'] = 'no' 
         response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
         return response
@@ -222,9 +269,9 @@ def download_audio(unique_id):
     if not track:
         return "Track Not Found", 404
     
-    link = get_tg_link(track['file_id'], track_row=track)
+    link = get_audio_link(track)
     if not link:
-        return "Audio Link Expired or Unavailable", 500
+        return "Audio Link Expired or Unavailable", 503
 
     headers = {}
     if 'Range' in request.headers: 
@@ -259,9 +306,6 @@ def download_audio(unique_id):
         for h in safe_headers:
             if h in req.headers: response.headers[h] = req.headers[h]
         
-        if req.status_code == 200 and 'Content-Length' not in response.headers and track['file_size']:
-            response.headers['Content-Length'] = track['file_size']
-
         response.headers['X-Accel-Buffering'] = 'no'
         response.headers['X-Robots-Tag'] = 'noindex, nofollow'
         response.headers['Cache-Control'] = 'public, max-age=86400'

@@ -7,6 +7,7 @@ Telegram soon allows only one request per 30 seconds: about 24,000 messages an
 hour. A full read runs in the background and continues after a restart.
 """
 import logging
+import os
 import re
 import sqlite3
 
@@ -73,15 +74,31 @@ def read_message(message):
     )
 
 
-async def connect():
-    """Log the bot in over MTProto, which can read old messages. None without an API id."""
+async def connect(session_file=None):
+    """Log the bot in over MTProto, which can read old messages. None without an API id.
+
+    Telegram limits new logins, so a caller that connects often passes a file to keep the login in.
+    """
     with _db() as conn:
         row = conn.execute("SELECT userbot_api_id, userbot_api_hash FROM settings WHERE id = 1").fetchone()
     if not row or not row[0] or not row[1]:
         return None
-    client = TelegramClient(StringSession(), int(row[0]), str(row[1]).strip(), flood_sleep_threshold=3600,
+    saved = None
+    if session_file and os.path.exists(session_file):
+        with open(session_file) as file:
+            saved = file.read().strip()
+    client = TelegramClient(StringSession(saved), int(row[0]), str(row[1]).strip(), flood_sleep_threshold=3600,
                             receive_updates=False)
-    await client.start(bot_token=Config.BOT_TOKEN)
+    try:
+        await client.start(bot_token=Config.BOT_TOKEN)
+    except Exception:
+        if saved:
+            os.remove(session_file)  # the next call logs in anew
+        await client.disconnect()
+        raise
+    if session_file and client.session.save() != saved:
+        with open(os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+            file.write(client.session.save())
     return client
 
 

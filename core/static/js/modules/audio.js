@@ -18,7 +18,7 @@ function silence() {
 export const slots = [0, 1].map(() => {
     const el = new Audio();
     el.preload = 'auto';
-    return { el, key: null, gain: null, retryAt: 0, failures: 0 };
+    return { el, key: null, gain: null, retryAt: 0, failures: 0, failed: null };
 });
 
 let context = null;
@@ -84,7 +84,8 @@ export function outputLatency() {
 }
 
 export function loadSlot(slot, trackId) {
-    if (slot.key === trackId || Date.now() < slot.retryAt) return;
+    if (slot.key === trackId) return;
+    if (slot.failed === trackId && Date.now() < slot.retryAt) return;  // another song need not wait
     slot.key = trackId;
     slot.el.playbackRate = 1;
     slot.el.src = `/stream/${trackId}`;
@@ -96,7 +97,8 @@ for (const slot of slots) {
         if (!slot.key) return;
         slot.failures++;
         slot.retryAt = Date.now() + Math.min(10000, 1000 * 2 ** slot.failures);
+        slot.failed = slot.key;
         slot.key = null;
     });
-    slot.el.addEventListener('playing', () => { slot.failures = 0; });
+    slot.el.addEventListener('playing', () => { slot.failures = 0; slot.failed = null; });
 }

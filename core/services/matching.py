@@ -7,6 +7,8 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 
+# SoundCloud and Deezer give 30 seconds of songs they do not give away.
+PREVIEW_SECONDS = 31
 UNKNOWN = {"", "unknown", "unknown artist", "unknown track", "youtube track", "track"}
 # Two recordings that differ in one of these are different songs for the listener.
 _VERSION_WORDS = {
@@ -186,6 +188,8 @@ def check(want_title, want_artist, want_duration, got_title, got_artist, got_dur
         return False, 0, "title only partly matches" if extra else "artist unknown"
     if diff is not None and diff > 45:
         return False, 0, f"length off by {int(diff)}s"
+    if diff is None and got_duration and 20 <= float(got_duration) <= PREVIEW_SECONDS:
+        return False, 0, "probably a preview"
 
     score = 100 - min(extra, 4) * 5 - (0 if credited else 8) - (10 if diff is None else int(min(diff, 45)))
     return True, score, "ok"

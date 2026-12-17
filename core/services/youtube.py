@@ -12,7 +12,7 @@ import yt_dlp
 from ytmusicapi import YTMusic
 from core.config import Config
 from core.services import request_log
-from core.services.matching import check as check_song, is_known
+from core.services.matching import PREVIEW_SECONDS, check as check_song, is_known
 
 # ایمپورت‌های مربوط به Mutagen برای تزریق متادیتا در سطح باینری
 from mutagen.mp3 import MP3
@@ -467,6 +467,8 @@ class YouTubeService:
                 expected_dur = int(float(metadata['duration']))
             except (ValueError, TypeError):
                 expected_dur = None
+        if video_id.startswith('sc_') and expected_dur and expected_dur <= PREVIEW_SECONDS:
+            expected_dur = None  # SoundCloud states the length of the preview, not of the song
 
         clean_art = re.sub(r'\s*-\s*Topic$', '', raw_artist, flags=re.IGNORECASE).strip()
 
@@ -505,7 +507,8 @@ class YouTubeService:
             ydl_opts = {
                 # bestaudio first; fall back to progressive muxed streams (itag 18)
                 # when YouTube's SABR experiment hides pure audio formats.
-                'format': 'bestaudio/best',
+                # SoundCloud offers some songs only as 30 second previews: no file is better.
+                'format': 'bestaudio[format_id!*=preview]/best[format_id!*=preview]',
                 'outtmpl': output_template,
                 'quiet': True,
                 'no_warnings': True,
@@ -564,14 +567,15 @@ class YouTubeService:
                     # ✂️ حذف سکوت‌های زائد ابتدای فایل (Smart Silence Stripper)
                     self.strip_leading_silence(final_path)
 
-                    # Previews and cut files: the substitute must be as long as its listing said.
-                    if cand and cand['duration']:
-                        actual = int(MP3(final_path).info.length)
-                        if abs(actual - cand['duration']) > 20:
-                            logger.warning(f"⚠️ [{source}] gave {actual}s instead of {cand['duration']}s. Rejected.")
-                            request_log.step(f"download {source}: cut file {actual}s")
-                            self.cleanup(video_id=video_id)
-                            continue
+                    # Previews and cut files: a substitute must be as long as its listing said. The requested
+                    # link itself may differ from the album version, but not be a fragment of it.
+                    actual = int(MP3(final_path).info.length)
+                    stated = cand['duration'] if cand else None
+                    if (stated and abs(actual - stated) > 20) or (expected_dur and actual < expected_dur * 0.5):
+                        logger.warning(f"⚠️ [{source}] gave {actual}s instead of {stated or expected_dur}s. Rejected.")
+                        request_log.step(f"download {source}: cut file {actual}s")
+                        self.cleanup(video_id=video_id)
+                        continue
 
                     request_log.step(f"download ok {source}" + (f" ({cand['title']} / {cand['artist']})" if cand else ""))
                     logger.info(f"[+] Successfully downloaded via [{source}]: {final_path}")

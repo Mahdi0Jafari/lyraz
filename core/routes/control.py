@@ -124,6 +124,23 @@ def listener_ready():
     return jsonify(state) if state else (jsonify({'status': 'error'}), 404)
 
 
+@control_bp.route('/api/playback/broken', methods=['POST'])
+def report_broken():
+    """A player could not load a song. Players aren't trusted, so the server tries it itself before skipping it."""
+    from core.routes.stream import is_playable, resolve_track
+    data = request.get_json(silent=True) or {}
+    token = data.get('token')
+    hub = playback.get_state(token)
+    item = next((i for i in ((hub or {}).get('item'), (hub or {}).get('next')) if i and i['item_id'] == data.get('item_id')), None)
+    if not item:
+        return jsonify({'skipped': False})
+    track = resolve_track(item['file_unique_id'])
+    if track and is_playable(track):
+        return jsonify({'skipped': False})
+    playback.skip_broken(token, item['item_id'])
+    return jsonify({'skipped': True})
+
+
 @control_bp.route('/api/playback/length', methods=['POST'])
 def report_length():
     """Real length of the current or next song, so every player moves on at the same moment."""

@@ -27,6 +27,7 @@ from telethon.errors import (
 from core.config import Config
 from core.services import request_log
 from core.services.matching import check as check_song, is_known
+from core.services.repair import WHOLE
 
 logger = logging.getLogger(__name__)
 
@@ -399,7 +400,7 @@ class TelegramLeechService:
             # 1. Check by spotify_id
             if spotify_id:
                 row = conn.execute(
-                    "SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL", 
+                    f"SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL AND {WHOLE}", 
                     (spotify_id,)
                 ).fetchone()
                 if row:
@@ -408,7 +409,7 @@ class TelegramLeechService:
             # 2. Check by youtube_id
             if youtube_id:
                 row = conn.execute(
-                    "SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL", 
+                    f"SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL AND {WHOLE}", 
                     (youtube_id,)
                 ).fetchone()
                 if row:
@@ -420,9 +421,9 @@ class TelegramLeechService:
                 clean_t = re.sub(r'[\(\[\{].*?[\)\]\}]', '', title).strip()
                 primary_artist = re.split(r'[,&]', artist)[0].strip()
                 if len(clean_t) >= 2 and len(primary_artist) >= 2:
-                    rows = conn.execute("""
+                    rows = conn.execute(f"""
                         SELECT * FROM tracks
-                        WHERE title LIKE ? AND performer LIKE ? AND storage_message_id IS NOT NULL
+                        WHERE title LIKE ? AND performer LIKE ? AND storage_message_id IS NOT NULL AND {WHOLE}
                         LIMIT 50
                     """, (f"%{clean_t}%", f"%{primary_artist}%")).fetchall()
                     best, best_score = None, 0
@@ -539,10 +540,11 @@ class TelegramLeechService:
         return all(item in ("cooled", "rate_limited") for item in outcomes)
 
     @classmethod
-    async def leech_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None, duration=None):
+    async def leech_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None, duration=None, save_to=None):
         """
         Cloud-fetch a track from a Spotify or YouTube link via the Telegram bot pool,
         then relay it to the official Lyraz bot for storage. No server bandwidth.
+        With `save_to` the file is only downloaded there: nothing is stored, the second result is its path.
         """
         spotify_id = cls.parse_spotify_id(media_url)
         youtube_id = youtube_id or cls.parse_youtube_id(media_url)
@@ -554,7 +556,7 @@ class TelegramLeechService:
             title=title,
             artist=artist,
             duration=duration,
-        )
+        ) if not save_to else (None, None)
         if existing:
             logger.info(f"[LeechEngine] Duplicate prevented: '{existing['title']}' already in vault via {match_type} (Storage Msg ID: {existing['storage_message_id']})")
             return True, existing
@@ -680,6 +682,9 @@ class TelegramLeechService:
                         return False, "No audio file received from Telegram bots."
                     return False, "Telegram bots stayed silent."
 
+                if save_to:
+                    return True, await client.download_media(audio_msg, save_to)
+
                 # 3. Extract metadata from the bot file (keep these for DB wait fallback)
                 doc = audio_msg.document or audio_msg.audio
                 file_title = "Unknown Track"
@@ -729,17 +734,17 @@ class TelegramLeechService:
                     row = None
                     if youtube_id:
                         row = conn.execute(
-                            "SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL",
+                            f"SELECT * FROM tracks WHERE youtube_id = ? AND storage_message_id IS NOT NULL AND {WHOLE}",
                             (youtube_id,),
                         ).fetchone()
                     if not row and spotify_id:
                         row = conn.execute(
-                            "SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL", 
+                            f"SELECT * FROM tracks WHERE spotify_id = ? AND storage_message_id IS NOT NULL AND {WHOLE}", 
                             (spotify_id,)
                         ).fetchone()
                     if not row and is_known(file_title) and is_known(performer):
                         row = conn.execute(
-                            "SELECT * FROM tracks WHERE title = ? AND performer = ? AND storage_message_id IS NOT NULL", 
+                            f"SELECT * FROM tracks WHERE title = ? AND performer = ? AND storage_message_id IS NOT NULL AND {WHOLE}", 
                             (file_title, performer)
                         ).fetchone()
                     if row:
@@ -776,6 +781,14 @@ class TelegramLeechService:
             return False, f"Cloud leech error: {str(e)}"
         finally:
             cls._is_user_busy = False
+
+    @classmethod
+    async def fetch_file(cls, media_url, save_to, title, artist, duration=None):
+        """Path of the song downloaded from the bots, or None."""
+        ok, result = await cls.leech_track(media_url, title=title, artist=artist, duration=duration, save_to=save_to)
+        if not ok:
+            logger.info(f"[LeechEngine] No file for '{title}': {result}")
+        return result if ok else None
 
     @classmethod
     async def ingest_and_register_track(cls, media_url, target_channel_id=None, title=None, artist=None, youtube_id=None, duration=None):
