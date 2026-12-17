@@ -116,6 +116,15 @@
         </div>
     </header>
 
+    <!-- Shown to anyone but the Hub owner -->
+    <div id="no-access" class="hidden fixed inset-0 z-[100] bg-dark flex flex-col items-center justify-center text-center p-8">
+        <h1 class="text-xl font-bold mb-3">Only the Hub owner can use the remote</h1>
+        <p class="text-sm text-gray-400 leading-relaxed max-w-xs mb-6">If this is your Hub, open the remote from the Lyraz bot in Telegram. Otherwise you can listen along and add songs.</p>
+        <a href="https://t.me/{{ config.BOT_USERNAME }}" class="bg-primary text-black font-bold px-7 py-3.5 rounded-full mb-3">Open Telegram</a>
+        <a href="/live/{{ token }}" class="text-sm text-gray-300 px-4 py-3">Listen along</a>
+    </div>
+    <div id="toast" role="status" class="hidden fixed top-20 left-1/2 -translate-x-1/2 z-[90] bg-white text-black text-sm font-semibold px-5 py-3 rounded-full shadow-2xl"></div>
+
     <!-- MAIN VIEW CONTAINER -->
     <div class="flex-1 relative overflow-hidden">
 
@@ -133,16 +142,14 @@
 
             <!-- Track Info -->
             <div class="text-center w-full px-4 space-y-1 mt-3">
-                <h1 id="np-title" class="text-xl sm:text-2xl font-extrabold truncate text-white tracking-tight">Select Track</h1>
-                <p id="np-artist" class="text-sm text-gray-400 truncate font-medium">Ready to play</p>
+                <h1 id="np-title" class="text-xl sm:text-2xl font-extrabold truncate text-white tracking-tight">Nothing playing</h1>
+                <p id="np-artist" class="text-sm text-gray-400 truncate font-medium">Send a song in Telegram</p>
             </div>
 
             <!-- Scrubbing Bar & Time -->
             <div class="w-full max-w-sm space-y-1 px-2 mt-2">
                 <div class="relative h-6 flex items-center">
                     <input type="range" id="seek-slider" min="0" max="100" value="0" class="w-full z-10" 
-                           onpointerdown="isDraggingSlider = true"
-                           ontouchstart="isDraggingSlider = true"
                            oninput="visualSeek(this.value)"
                            onchange="commitSeek(this.value)"> 
                     <div id="seek-fill" class="absolute h-1 bg-primary rounded-full pointer-events-none" style="width: 0%"></div>
@@ -154,7 +161,10 @@
             </div>
 
             <!-- Playback Controls -->
-            <div class="flex items-center justify-center gap-8 w-full max-w-xs py-1">
+            <div class="flex items-center justify-between w-full max-w-xs py-1">
+                <button onclick="toggleShuffle()" id="shuffle-btn" class="text-gray-500 tap-effect size-11 flex items-center justify-center" aria-label="Shuffle" aria-pressed="false">
+                    <span class="material-symbols-rounded text-2xl">shuffle</span>
+                </button>
                 <button onclick="goPrevTrack()" class="text-gray-400 hover:text-white tap-effect p-3 transition" title="Previous">
                     <span class="material-symbols-rounded text-4xl">skip_previous</span>
                 </button>
@@ -165,6 +175,9 @@
                 
                 <button onclick="goNextTrack()" class="text-gray-400 hover:text-white tap-effect p-3 transition" title="Next">
                     <span class="material-symbols-rounded text-4xl">skip_next</span>
+                </button>
+                <button onclick="cycleRepeat()" id="repeat-btn" class="text-gray-500 tap-effect size-11 flex items-center justify-center" aria-label="Repeat">
+                    <span class="material-symbols-rounded text-2xl">repeat</span>
                 </button>
             </div>
 
@@ -220,7 +233,7 @@
                 <div class="flex items-center gap-3 min-w-0">
                     <img id="mini-cover" src="/cover/default" onerror="this.src='/cover/default'" class="w-11 h-11 rounded-xl object-cover bg-black shrink-0 border border-white/10">
                     <div class="min-w-0">
-                        <div id="mini-title" class="text-xs font-bold truncate text-white">Select Track</div>
+                        <div id="mini-title" class="text-xs font-bold truncate text-white">Nothing playing</div>
                         <div id="mini-artist" class="text-[11px] text-gray-400 truncate">--</div>
                     </div>
                 </div>
@@ -243,601 +256,306 @@
     <!-- ========================================== -->
     <script>
         const SESSION_TOKEN = "{{ token }}";
-        
-        let isPlaying = false;
-        let currentTrackId = null;
+        const tg = window.Telegram?.WebApp;
+        // Telegram's signed proof of who opened this page. It is also in the URL, in case its script didn't load.
+        const initData = tg?.initData || new URLSearchParams(location.hash.slice(1)).get('tgWebAppData') || '';
+        const $ = id => document.getElementById(id);
+
+        // The server's playback state is the truth; this page shows it and sends commands.
+        let live = null;
         let tracksData = [];
-        let volumeDebounce = null;
+        let clockOffset = Date.now() / 1000 - performance.now() / 1000;
+        let shownItemId = null;
         let isDraggingSlider = false;
-        let currentDuration = 0;
+        let volumeTouchedAt = 0;
+        let volumeDebounce = null;
         let lastVolume = 100;
-        let currentView = 'player'; // 'player' or 'queue'
 
-        // --- View Switching ---
+        const serverNow = () => performance.now() / 1000 + clockOffset;
+
+        async function syncClock() {
+            let best = Infinity;
+            for (let i = 0; i < 4; i++) {
+                try {
+                    const sentAt = performance.now();
+                    const res = await fetch('/api/sync/time', { cache: 'no-store' });
+                    const receivedAt = performance.now();
+                    const { server_time } = await res.json();
+                    if (receivedAt - sentAt < best) {
+                        best = receivedAt - sentAt;
+                        clockOffset = server_time + best / 2000 - receivedAt / 1000;
+                    }
+                } catch (e) {}
+            }
+        }
+
+        // ---------- Views ----------
         function switchView(view) {
-            currentView = view;
-            const playerView = document.getElementById('view-player');
-            const queueView = document.getElementById('view-queue');
-            const playerBtn = document.getElementById('tab-player-btn');
-            const queueBtn = document.getElementById('tab-queue-btn');
-
-            if (view === 'player') {
-                playerView.classList.remove('hidden');
-                queueView.classList.add('hidden');
-                
-                playerBtn.className = "px-3.5 py-1 rounded-full text-xs font-semibold transition-all bg-white text-black shadow-sm flex items-center gap-1.5 tap-effect";
-                queueBtn.className = "px-3.5 py-1 rounded-full text-xs font-semibold transition-all text-gray-400 hover:text-white flex items-center gap-1.5 tap-effect";
-                
-                if (tg?.BackButton) tg.BackButton.hide();
+            const on = "px-3.5 py-1 rounded-full text-xs font-semibold transition-all bg-white text-black shadow-sm flex items-center gap-1.5 tap-effect";
+            const off = "px-3.5 py-1 rounded-full text-xs font-semibold transition-all text-gray-400 hover:text-white flex items-center gap-1.5 tap-effect";
+            $('view-player').classList.toggle('hidden', view !== 'player');
+            $('view-queue').classList.toggle('hidden', view !== 'queue');
+            $('tab-player-btn').className = view === 'player' ? on : off;
+            $('tab-queue-btn').className = view === 'queue' ? on : off;
+            if (view === 'queue') {
+                tg?.BackButton?.show();
+                document.querySelector('.active-track')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
             } else {
-                playerView.classList.add('hidden');
-                queueView.classList.remove('hidden');
-                
-                queueBtn.className = "px-3.5 py-1 rounded-full text-xs font-semibold transition-all bg-white text-black shadow-sm flex items-center gap-1.5 tap-effect";
-                playerBtn.className = "px-3.5 py-1 rounded-full text-xs font-semibold transition-all text-gray-400 hover:text-white flex items-center gap-1.5 tap-effect";
-                
-                if (tg?.BackButton) {
-                    tg.BackButton.show();
-                    tg.BackButton.onClick(() => switchView('player'));
-                }
-
-                // Focus active song if exists
-                const activeEl = document.querySelector('.active-track');
-                if (activeEl) {
-                    activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
+                tg?.BackButton?.hide();
             }
-        }
-
-        // --- NTP-Inspired Clock Offset & Timing ---
-        let serverTimeOffset = 0; // ثانیه‌های تفاوت ساعت محلی گوشی با سرور
-
-        async function calibrateWithNTP() {
-            try {
-                const t0 = performance.now();
-                const res = await fetch('/api/sync/time', { cache: 'no-store' });
-                if (res.ok) {
-                    const data = await res.json();
-                    const t1 = performance.now();
-                    const rttSec = (t1 - t0) / 1000;
-                    const localAfter = Date.now() / 1000;
-                    serverTimeOffset = data.server_time + (rttSec / 2) - localAfter;
-                    console.log(`⏱ [Remote NTP] Offset calibrated: ${(serverTimeOffset * 1000).toFixed(1)}ms`);
-                }
-            } catch(e) {}
-        }
-
-        function calibrateServerClock(serverNow) {
-            if (!serverNow) return;
-            const localNow = Date.now() / 1000;
-            // اختلاف ساعت سرور با ساعت محلی
-            serverTimeOffset = serverNow - localNow;
-        }
-
-        // --- Playback / Seeking Logic ---
-        let seekActionLock = 0; // قفل محافظت از موقعیت اسلایدر پس از جابجایی توسط کاربر
-
-        function visualSeek(percent) {
-            isDraggingSlider = true;
-            seekActionLock = Date.now();
-            document.getElementById('seek-fill').style.width = percent + '%';
-            if (currentDuration > 0) {
-                const sec = (percent / 100) * currentDuration;
-                document.getElementById('current-time-label').innerText = formatTime(sec);
-            }
-        }
-
-        function commitSeek(percent) {
-            if (currentDuration > 0) {
-                const timeInSeconds = (percent / 100) * currentDuration;
-                lastReportedSec = timeInSeconds;
-                lastReportLocalTime = Date.now();
-                seekActionLock = Date.now(); // قفل تا ۲ ثانیه تا پکت‌های قبلی سرور آن را برنگردانند
-                
-                if (navigator.vibrate) navigator.vibrate(20);
-                sendCommand('seek', timeInSeconds);
-            }
-            setTimeout(() => { isDraggingSlider = false; }, 300);
-        }
-
-        function escapeHtml(str) {
-            if (!str) return '';
-            return String(str)
-                .replace(/&/g, "&amp;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/"/g, "&quot;")
-                .replace(/'/g, "&#039;");
         }
 
         function formatTime(seconds) {
             if (!seconds || isNaN(seconds)) return "0:00";
-            seconds = Math.max(0, seconds);
-            const m = Math.floor(seconds / 60);
-            const s = Math.floor(seconds % 60);
-            return `${m}:${s < 10 ? '0' : ''}${s}`;
+            const s = Math.max(0, Math.floor(seconds));
+            return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
         }
 
-        function updateVolume(val) {
-            document.getElementById('vol-fill').style.width = val + '%';
-            const icon = document.getElementById('vol-icon');
-            if (val == 0) icon.innerText = 'volume_off';
-            else if (val < 50) icon.innerText = 'volume_down';
-            else icon.innerText = 'volume_up';
-
-            clearTimeout(volumeDebounce);
-            volumeDebounce = setTimeout(() => { sendCommand('volume', val); }, 100); 
+        function escapeHtml(str) {
+            return String(str ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
         }
 
-        function toggleMute() {
-            const slider = document.getElementById('vol-slider');
-            if (slider.value > 0) {
-                lastVolume = slider.value;
-                slider.value = 0;
-                updateVolume(0);
-            } else {
-                slider.value = lastVolume || 100;
-                updateVolume(slider.value);
-            }
-        }
-
-        async function loadQueue() {
-            try {
-                const res = await fetch(`/api/control/queue/${SESSION_TOKEN}`);
-                const tracks = await res.json();
-                tracksData = tracks;
-                renderList(tracks);
-                
-                if (!currentTrackId && tracks.length > 0) {
-                    const active = tracks.find(t => t.is_played === 0) || tracks[0];
-                    if (active) updateNowPlayingUI(active, false);
-                }
-            } catch(e) { 
-                console.error("Queue load error:", e); 
-            }
-        }
-
-        function renderList(tracks) {
-            const container = document.getElementById('queue-list');
-            const countStr = `${tracks.length} TRACKS`;
-            document.getElementById('queue-badge').innerText = tracks.length;
-            document.getElementById('queue-count-label').innerText = countStr;
-
-            if (tracks.length === 0) {
-                container.innerHTML = `<div class='text-center text-gray-600 py-16 text-xs'>Queue is empty. Send a link in Telegram!</div>`;
-                document.getElementById('peek-next-track').innerText = "Queue is empty";
-                return;
-            }
-
-            // Find current active index and peek next
-            const activeIdx = tracks.findIndex(t => t.file_unique_id === currentTrackId);
-            if (activeIdx >= 0 && activeIdx < tracks.length - 1) {
-                const nextTrack = tracks[activeIdx + 1];
-                document.getElementById('peek-next-track').innerText = `${nextTrack.title} — ${nextTrack.performer}`;
-            } else if (tracks.length > 0) {
-                document.getElementById('peek-next-track').innerText = `${tracks[0].title} — ${tracks[0].performer}`;
-            }
-
-            container.innerHTML = '';
-
-            tracks.forEach((track, idx) => {
-                const isActive = track.file_unique_id === currentTrackId;
-                const isPlayed = track.is_played === 1;
-
-                const el = document.createElement('div');
-                el.id = `remote-item-${track.file_unique_id}`;
-                el.dataset.id = track.file_unique_id;
-                el.className = `flex items-center gap-3 p-2.5 rounded-2xl border transition-all cursor-pointer tap-effect ${
-                    isActive 
-                        ? 'active-track bg-primary/10 border-primary/40 shadow-[0_4px_20px_rgba(29,185,84,0.15)]' 
-                        : isPlayed 
-                            ? 'bg-white/[0.02] border-transparent opacity-50' 
-                            : 'bg-white/[0.04] border-white/5 hover:bg-white/[0.08]'
-                }`;
-                
-                el.innerHTML = `
-                    <div class="text-xs font-mono font-bold w-5 text-center text-gray-500 shrink-0">
-                        ${isActive ? '' : (idx + 1)}
-                    </div>
-                    <div class="relative w-11 h-11 shrink-0 rounded-xl overflow-hidden bg-black border border-white/10">
-                        <img src="/cover/${track.file_unique_id}" onerror="this.src='/cover/default'" class="w-full h-full object-cover ${isPlayed ? 'grayscale' : ''}" loading="lazy">
-                        ${isActive ? `
-                            <div class="absolute inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center gap-0.5">
-                                <div class="eq-bar"></div>
-                                <div class="eq-bar"></div>
-                                <div class="eq-bar"></div>
-                            </div>
-                        ` : ''}
-                    </div>
-                    <div class="flex-1 min-w-0 flex flex-col gap-0.5">
-                        <h4 class="font-bold truncate text-xs ${isActive ? 'text-primary' : 'text-gray-100'}">${escapeHtml(track.title)}</h4>
-                        <div class="flex items-center gap-2">
-                            <p class="text-[11px] text-gray-400 truncate">${escapeHtml(track.performer)}</p>
-                            ${track.duration ? `<span class="text-[10px] text-gray-600 font-mono">• ${formatTime(track.duration)}</span>` : ''}
-                        </div>
-                    </div>
-                    <button class="del-btn text-gray-600 hover:text-red-400 p-2 transition rounded-full hover:bg-white/10 flex items-center justify-center shrink-0">
-                        <span class="material-symbols-rounded text-lg">close</span>
-                    </button>
-                `;
-                
-                el.onclick = (e) => {
-                    if (e.target.closest('.del-btn')) {
-                        deleteTrack(track.item_id, el); 
-                        return;
-                    }
-                    playNow(track);
-                };
-                container.appendChild(el);
-            });
-        }
-
-        function filterQueue(query) {
-            const q = query.toLowerCase().trim();
-            const items = document.querySelectorAll('#queue-list > div');
-            items.forEach(el => {
-                const title = el.querySelector('h4')?.innerText.toLowerCase() || '';
-                const artist = el.querySelector('p')?.innerText.toLowerCase() || '';
-                if (!q || title.includes(q) || artist.includes(q)) {
-                    el.style.display = 'flex';
-                } else {
-                    el.style.display = 'none';
-                }
-            });
-        }
-
-        // تغییر هوشمند و بدون تخریب کل DOM برای حفظ اسکرول کاربر
-        function updateNowPlayingUI(track, reRenderList = true) {
-            if (!track) return;
-            const changed = currentTrackId !== track.file_unique_id;
-            currentTrackId = track.file_unique_id;
-            
-            document.getElementById('current-cover').src = `/cover/${track.file_unique_id}`;
-            document.getElementById('mini-cover').src = `/cover/${track.file_unique_id}`;
-            document.getElementById('np-title').innerText = track.title;
-            document.getElementById('mini-title').innerText = track.title;
-            document.getElementById('np-artist').innerText = track.performer;
-            document.getElementById('mini-artist').innerText = track.performer;
-
-            if (track.duration) {
-                currentDuration = track.duration;
-                document.getElementById('duration-label').innerText = formatTime(track.duration);
-            }
-
-            // اگر آهنگ عوض شده، زمان جاری و اسلایدر بلافاصله ریست شوند
-            if (changed) {
-                document.getElementById('seek-slider').value = 0;
-                document.getElementById('seek-fill').style.width = '0%';
-                document.getElementById('current-time-label').innerText = "0:00";
-            }
-
-            // تغییر هوشمند کلاس‌های اکتیو بدون رفرش کل لیست برای حفظ اسکرول کاربر
-            if (changed && reRenderList) {
-                const oldEl = document.querySelector('.active-track');
-                const newEl = document.getElementById(`remote-item-${track.file_unique_id}`);
-                
-                if (oldEl && newEl) {
-                    oldEl.classList.remove('active-track', 'bg-primary/10', 'border-primary/40');
-                    oldEl.classList.add('bg-white/[0.04]', 'border-white/5');
-                    const oldEq = oldEl.querySelector('.eq-bar')?.parentElement;
-                    if (oldEq) oldEq.remove();
-
-                    newEl.classList.add('active-track', 'bg-primary/10', 'border-primary/40');
-                    newEl.classList.remove('bg-white/[0.04]', 'border-white/5', 'opacity-50');
-                    const imgBox = newEl.querySelector('.relative');
-                    if (imgBox && !newEl.querySelector('.eq-bar')) {
-                        imgBox.insertAdjacentHTML('beforeend', `
-                            <div class="absolute inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center gap-0.5">
-                                <div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div>
-                            </div>
-                        `);
-                    }
-                } else {
-                    renderList(tracksData);
-                }
-            }
-        }
-
-        async function playNow(track) {
-            triggerHaptic('medium');
-            updateNowPlayingUI(track, true);
-            isPlaying = true;
-            userActionLock = Date.now();
-            updatePlayBtn();
-            fetch(`/stream/warmup/${track.file_unique_id}`);
-            sendCommand('jump', track.file_unique_id);
-        }
-
-        // ⚡️ انتقال آنی و بدون تاخیر به آهنگ بعدی (Instant Optimistic Next)
-        function goNextTrack() {
-            triggerHaptic('medium');
-            userActionLock = Date.now();
-            seekActionLock = Date.now(); // قفل ۲ ثانیه‌ای برای نادیده گرفتن پکت‌های آهنگ قبلی
-            lastReportedSec = 0;
-            lastReportLocalTime = Date.now();
-            
-            if (tracksData && tracksData.length > 0) {
-                const currentIdx = tracksData.findIndex(t => t.file_unique_id === currentTrackId);
-                const nextIdx = (currentIdx + 1) % tracksData.length;
-                const nextTrack = tracksData[nextIdx];
-                if (nextTrack) {
-                    updateNowPlayingUI(nextTrack, true);
-                    isPlaying = true;
-                    updatePlayBtn();
-                    // ریست فوری اسلایدر زمان
-                    document.getElementById('seek-slider').value = 0;
-                    document.getElementById('seek-fill').style.width = '0%';
-                    document.getElementById('current-time-label').innerText = "0:00";
-                }
-            }
-            sendCommand('next');
-        }
-
-        // ⚡️ انتقال آنی و بدون تاخیر به آهنگ قبلی (Instant Optimistic Previous)
-        function goPrevTrack() {
-            triggerHaptic('medium');
-            userActionLock = Date.now();
-            seekActionLock = Date.now(); // قفل ۲ ثانیه‌ای برای نادیده گرفتن پکت‌های آهنگ قبلی
-            lastReportedSec = 0;
-            lastReportLocalTime = Date.now();
-            
-            if (tracksData && tracksData.length > 0) {
-                const currentIdx = tracksData.findIndex(t => t.file_unique_id === currentTrackId);
-                const prevIdx = (currentIdx - 1 + tracksData.length) % tracksData.length;
-                const prevTrack = tracksData[prevIdx];
-                if (prevTrack) {
-                    updateNowPlayingUI(prevTrack, true);
-                    isPlaying = true;
-                    updatePlayBtn();
-                    // ریست فوری اسلایدر زمان
-                    document.getElementById('seek-slider').value = 0;
-                    document.getElementById('seek-fill').style.width = '0%';
-                    document.getElementById('current-time-label').innerText = "0:00";
-                }
-            }
-            sendCommand('prev');
-        }
-
-        let userActionLock = 0; // جلوگیری از برگشت وضعیت توسط پکت‌های تاخیری SSE
-
-        function togglePlayState() {
-            isPlaying = !isPlaying;
-            userActionLock = Date.now(); // قفل خوش‌بینانه به مدت ۸۰۰ میلی‌ثانیه
-            updatePlayBtn();
-            sendCommand(isPlaying ? 'play' : 'pause');
-        }
-
-        function updatePlayBtn() {
-            const mainIcon = document.querySelector('#play-pause-btn span');
-            const miniIcon = document.querySelector('#mini-play-btn span');
-            const iconName = isPlaying ? "pause" : "play_arrow";
-            if (mainIcon) mainIcon.innerText = iconName;
-            if (miniIcon) miniIcon.innerText = iconName;
-        }
-
-        async function sendCommand(cmd, payload = null) {
-            try {
-                if (cmd !== 'volume' && cmd !== 'seek') triggerHaptic('light');
-                const clientTime = (Date.now() / 1000) + serverTimeOffset;
-                await fetch('/api/control/command', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ 
-                        token: SESSION_TOKEN, 
-                        action: cmd, 
-                        payload: payload,
-                        client_timestamp: clientTime
-                    })
-                });
-            } catch(e) {
-                console.error("Command error:", e);
-            }
-        }
-
-        async function deleteTrack(dbId, el) {
-            const doDelete = async () => {
-                el.style.opacity = '0';
-                el.style.transform = 'translateX(50px)';
-                setTimeout(() => el.remove(), 250);
-                
-                tracksData = tracksData.filter(t => t.item_id !== dbId);
-                document.getElementById('queue-badge').innerText = tracksData.length;
-                document.getElementById('queue-count-label').innerText = `${tracksData.length} TRACKS`;
-                
-                await sendCommand('remove', dbId);
-            };
-
-            if (tg && typeof tg.showConfirm === 'function') {
-                tg.showConfirm("Remove this track from queue?", (confirmed) => {
-                    if (confirmed) doDelete();
-                });
-            } else {
-                if (confirm("Remove this track from queue?")) {
-                    doDelete();
-                }
-            }
-        }
-
-        // ==========================================
-        // 📡 RESILIENT SSE & PTP REAL-TIME ENGINE
-        // ==========================================
-        let sseInstance = null;
-        let sseReconnectTimer = null;
-
-        function initSSE() {
-            if (sseInstance) {
-                try { sseInstance.close(); } catch(e) {}
-            }
-
-            sseInstance = new EventSource(`/api/events/${SESSION_TOKEN}`);
-            
-            sseInstance.onopen = () => {
-                console.log("⚡️ SSE Tunnel Connected & Active");
-            };
-
-            sseInstance.onmessage = (e) => {
-                try {
-                    const data = JSON.parse(e.data);
-                    if (data.session_token && data.session_token !== SESSION_TOKEN) return;
-
-                    // کالیبراسیون ساعت جهانی با سرور
-                    if (data.server_now) {
-                        calibrateServerClock(data.server_now);
-                    }
-
-                    if (data.type === 'status_update') {
-                        const status = data.payload;
-                        currentDuration = status.duration; 
-
-                        // اگر کاربر به تازگی دکمه پلی/پاز را لمس نکرده، وضعیت را اعمال کن
-                        if (Date.now() - userActionLock > 800) {
-                            if (isPlaying !== status.is_playing) {
-                                isPlaying = status.is_playing;
-                                updatePlayBtn();
-                            }
-                        }
-
-                        if (currentTrackId !== status.file_unique_id) {
-                            const track = tracksData.find(t => t.file_unique_id === status.file_unique_id);
-                            if (track) updateNowPlayingUI(track, true);
-                            else loadQueue(); 
-                        }
-
-                        // اسلایدر فقط و فقط در صورتی آپدیت شود که پکت مربوط به همین ترک فعال باشد
-                        const isSameTrack = status.file_unique_id === currentTrackId;
-                        const isSeekLocked = (Date.now() - seekActionLock) < 2000;
-
-                        if (isSameTrack && !isDraggingSlider && !isSeekLocked && status.duration > 0) {
-                            let liveCurrentTime = status.current_time;
-                            if (status.is_playing && data.server_now) {
-                                const localNow = (Date.now() / 1000) + serverTimeOffset;
-                                const elapsed = Math.max(0, localNow - data.server_now);
-                                if (elapsed < 5) liveCurrentTime += elapsed;
-                            }
-
-                            lastReportedSec = liveCurrentTime;
-                            lastReportLocalTime = Date.now();
-
-                            const percent = Math.min(100, (liveCurrentTime / status.duration) * 100);
-                            document.getElementById('seek-slider').value = percent;
-                            document.getElementById('seek-fill').style.width = percent + '%';
-                            document.getElementById('current-time-label').innerText = formatTime(liveCurrentTime);
-                            document.getElementById('duration-label').innerText = formatTime(status.duration);
-                        }
-                    }
-                    
-                    if (data.type === 'device_count' && data.count !== undefined) {
-                        const badgeVal = document.getElementById('device-count-val');
-                        if (badgeVal) badgeVal.innerText = data.count;
-                    }
-                    
-                    if (data.type === 'new_track' || (data.file_unique_id && !data.type)) {
-                        loadQueue(); 
-                    }
-                    if (data.type === 'command' && ['next', 'prev', 'jump', 'remove'].includes(data.action)) {
-                        setTimeout(loadQueue, 300);
-                    }
-                } catch(err) {
-                    // Ignore ping/heartbeat JSON errors
-                }
-            };
-
-            sseInstance.onerror = () => {
-                console.warn("⚠️ SSE dropped. Auto-reconnecting in 2s...");
-                try { sseInstance.close(); } catch(e) {}
-                clearTimeout(sseReconnectTimer);
-                sseReconnectTimer = setTimeout(initSSE, 2000);
-            };
-        }
-
-        async function initLiveState() {
-            try {
-                const res = await fetch(`/api/stream/state/${SESSION_TOKEN}`);
-                if (!res.ok) return;
-                const live = await res.json();
-                if (live && live.status === 'active' && live.file_unique_id) {
-                    isPlaying = !!live.is_playing;
-                    updatePlayBtn();
-                    
-                    const track = tracksData.find(t => t.file_unique_id === live.file_unique_id);
-                    if (track) {
-                        updateNowPlayingUI(track, false);
-                    }
-                    
-                    if (live.seek_position !== undefined && currentDuration > 0) {
-                        lastReportedSec = live.seek_position;
-                        lastReportLocalTime = Date.now();
-                        const percent = Math.min(100, (live.seek_position / currentDuration) * 100);
-                        document.getElementById('seek-slider').value = percent;
-                        document.getElementById('seek-fill').style.width = percent + '%';
-                        document.getElementById('current-time-label').innerText = formatTime(live.seek_position);
-                    }
-                }
-            } catch(e) {
-                console.error("Live state init error:", e);
-            }
-        }
-
-        // 🛡 بازیابی اتصال در صورت قفل شدن صفحه یا جابجایی تب تلگرام (Mobile Lifecycle)
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') {
-                console.log("📱 Mobile screen wake-up: re-syncing...");
-                loadQueue().then(initLiveState);
-                initSSE();
-            }
-        });
-        window.addEventListener('pageshow', () => {
-            loadQueue().then(initLiveState);
-            initSSE();
-        });
-
-        // Telegram WebApp Integration & Haptic Feedback
-        const tg = window.Telegram?.WebApp;
-        if (tg) {
-            try {
-                tg.ready();
-                tg.expand();
-                tg.headerColor = '#0c0d0e';
-                tg.backgroundColor = '#0c0d0e';
-            } catch(e) {
-                console.warn("Telegram WebApp init error:", e);
-            }
+        function toast(text) {
+            $('toast').textContent = text;
+            $('toast').classList.remove('hidden');
+            clearTimeout(toast.timer);
+            toast.timer = setTimeout(() => $('toast').classList.add('hidden'), 3000);
         }
 
         function triggerHaptic(type = 'light') {
             try {
-                if (tg?.HapticFeedback) {
-                    if (type === 'selection') tg.HapticFeedback.selectionChanged();
-                    else if (type === 'medium') tg.HapticFeedback.impactOccurred('medium');
-                    else tg.HapticFeedback.impactOccurred('light');
-                } else if (navigator.vibrate) {
-                    navigator.vibrate(type === 'medium' ? 40 : 25);
-                }
-            } catch(e) {}
+                if (tg?.HapticFeedback) tg.HapticFeedback.impactOccurred(type);
+                else navigator.vibrate?.(type === 'medium' ? 40 : 25);
+            } catch (e) {}
         }
 
-        // Boot
-        calibrateWithNTP();
-        loadQueue().then(initLiveState);
-        initSSE();
-        setInterval(loadQueue, 15000);
+        // ---------- State ----------
+        function applyState(next) {
+            if (!next || (live && next.version < live.version)) return;
+            const queueChanged = !live || live.count !== next.count || live.item?.item_id !== next.item?.item_id;
+            live = next;
+            render();
+            if (queueChanged) loadQueue();
+        }
 
-        // ⏱ تیکر محلی ۱ ثانیه‌ای برای حرکت روان اسلایدر و ثانیه‌شمار گوشی (Smooth 1-Sec Progress)
-        let lastReportedSec = 0;
-        let lastReportLocalTime = Date.now();
+        async function refreshState() {
+            try {
+                const res = await fetch(`/api/stream/state/${SESSION_TOKEN}`, { cache: 'no-store' });
+                if (res.ok) applyState(await res.json());
+            } catch (e) {}
+        }
 
-        setInterval(() => {
-            if (isPlaying && !isDraggingSlider && currentDuration > 0) {
-                const now = Date.now();
-                const delta = (now - lastReportLocalTime) / 1000;
-                const estimatedSec = Math.min(currentDuration, lastReportedSec + delta);
-                
-                const percent = Math.min(100, (estimatedSec / currentDuration) * 100);
-                document.getElementById('seek-slider').value = percent;
-                document.getElementById('seek-fill').style.width = percent + '%';
-                document.getElementById('current-time-label').innerText = formatTime(estimatedSec);
+        function render() {
+            const item = live.item;
+            if ((item?.item_id ?? null) !== shownItemId) {
+                shownItemId = item?.item_id ?? null;
+                const cover = item ? `/cover/${item.file_unique_id}` : '/cover/default';
+                $('current-cover').src = $('mini-cover').src = cover;
+                $('np-title').innerText = $('mini-title').innerText = item ? item.title : 'Nothing playing';
+                $('np-artist').innerText = $('mini-artist').innerText = item ? item.performer : 'Send a song in Telegram';
+                renderList();
             }
-        }, 500);
+            $('peek-next-track').innerText = live.next ? `${live.next.title} — ${live.next.performer}` : 'Nothing yet';
+            const icon = live.status === 'playing' ? 'pause' : 'play_arrow';
+            $('play-pause-btn').querySelector('span').innerText = icon;
+            $('mini-play-btn').querySelector('span').innerText = icon;
+            $('shuffle-btn').className = $('shuffle-btn').className.replace(/text-(gray-500|primary)/, live.shuffle ? 'text-primary' : 'text-gray-500');
+            $('shuffle-btn').setAttribute('aria-pressed', live.shuffle);
+            $('repeat-btn').className = $('repeat-btn').className.replace(/text-(gray-500|primary)/, live.repeat === 'off' ? 'text-gray-500' : 'text-primary');
+            $('repeat-btn').querySelector('span').innerText = live.repeat === 'one' ? 'repeat_one' : 'repeat';
+            if (Date.now() - volumeTouchedAt > 1500) showVolume(live.volume);
+            $('duration-label').innerText = formatTime(item?.duration);
+            renderPosition();
+        }
+
+        function renderPosition() {
+            if (!live || isDraggingSlider) return;
+            const length = live.item?.duration || 0;
+            let position = live.item ? live.position : 0;
+            if (live.status === 'playing') position += Math.max(0, serverNow() - live.anchor);
+            if (length) position = Math.min(position, length);
+            const percent = length ? (position / length) * 100 : 0;
+            $('seek-slider').value = percent;
+            $('seek-fill').style.width = percent + '%';
+            $('current-time-label').innerText = formatTime(position);
+        }
+
+        // ---------- Commands ----------
+        async function sendCommand(action, payload = null) {
+            try {
+                const res = await fetch('/api/control/command', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData },
+                    body: JSON.stringify({ token: SESSION_TOKEN, action, payload })
+                });
+                if (res.status === 403) return $('no-access').classList.remove('hidden');
+                if (!res.ok) throw new Error(res.status);
+                applyState((await res.json()).state);
+            } catch (e) {
+                toast("That didn't go through. Check your connection.");
+                refreshState();
+            }
+        }
+
+        function togglePlayState() {
+            if (!live) return;
+            if (!live.count) return toast('Send a song in Telegram first');
+            triggerHaptic();
+            sendCommand(live.status === 'playing' ? 'pause' : 'play');
+        }
+        function goNextTrack() { triggerHaptic('medium'); sendCommand('next'); }
+        function goPrevTrack() { triggerHaptic('medium'); sendCommand('prev'); }
+        function toggleShuffle() { triggerHaptic(); sendCommand('shuffle', !live?.shuffle); }
+        function cycleRepeat() {
+            triggerHaptic();
+            const modes = ['off', 'all', 'one'];
+            sendCommand('repeat', modes[(modes.indexOf(live?.repeat) + 1) % modes.length]);
+        }
+
+        function visualSeek(percent) {
+            isDraggingSlider = true;
+            $('seek-fill').style.width = percent + '%';
+            $('current-time-label').innerText = formatTime((percent / 100) * (live?.item?.duration || 0));
+        }
+        async function commitSeek(percent) {
+            const length = live?.item?.duration;
+            if (length) {
+                triggerHaptic();
+                await sendCommand('seek', (percent / 100) * length);
+            }
+            isDraggingSlider = false;
+        }
+
+        function showVolume(value) {
+            $('vol-slider').value = value;
+            $('vol-fill').style.width = value + '%';
+            $('vol-icon').innerText = value == 0 ? 'volume_off' : value < 50 ? 'volume_down' : 'volume_up';
+        }
+        function updateVolume(value) {
+            volumeTouchedAt = Date.now();
+            showVolume(value);
+            clearTimeout(volumeDebounce);
+            volumeDebounce = setTimeout(() => sendCommand('volume', Number(value)), 120);
+        }
+        function toggleMute() {
+            const value = Number($('vol-slider').value);
+            if (value > 0) lastVolume = value;
+            updateVolume(value > 0 ? 0 : lastVolume);
+        }
+
+        // ---------- Queue ----------
+        async function loadQueue() {
+            try {
+                const res = await fetch(`/api/control/queue/${SESSION_TOKEN}`);
+                const tracks = await res.json();
+                if (!Array.isArray(tracks)) return;
+                tracksData = tracks;
+                renderList();
+            } catch (e) {}
+        }
+
+        function renderList() {
+            const container = $('queue-list');
+            $('queue-badge').innerText = tracksData.length;
+            $('queue-count-label').innerText = `${tracksData.length} TRACKS`;
+            if (!tracksData.length) {
+                container.innerHTML = `<div class="text-center text-gray-400 py-16 text-sm">The queue is empty. Send a song name or link in Telegram.</div>`;
+                return;
+            }
+            container.innerHTML = '';
+            tracksData.forEach((track, idx) => {
+                const isActive = track.item_id === shownItemId;
+                const isPlayed = !isActive && track.is_played;
+                const el = document.createElement('div');
+                el.className = `flex items-center gap-3 p-2.5 rounded-2xl border transition-all cursor-pointer tap-effect ${
+                    isActive ? 'active-track bg-primary/10 border-primary/40'
+                        : isPlayed ? 'bg-white/[0.02] border-transparent opacity-50'
+                            : 'bg-white/[0.04] border-white/5 hover:bg-white/[0.08]'}`;
+                el.innerHTML = `
+                    <div class="text-xs font-mono font-bold w-5 text-center text-gray-500 shrink-0">${isActive ? '' : idx + 1}</div>
+                    <div class="relative w-11 h-11 shrink-0 rounded-xl overflow-hidden bg-black border border-white/10">
+                        <img src="/cover/${encodeURIComponent(track.file_unique_id)}" onerror="this.onerror=null; this.src='/cover/default'" class="w-full h-full object-cover ${isPlayed ? 'grayscale' : ''}" loading="lazy">
+                        ${isActive ? '<div class="absolute inset-0 bg-black/60 flex items-center justify-center gap-0.5"><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div></div>' : ''}
+                    </div>
+                    <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <h4 class="font-bold truncate text-xs ${isActive ? 'text-primary' : 'text-gray-100'}">${escapeHtml(track.title)}</h4>
+                        <p class="text-[11px] text-gray-400 truncate">${escapeHtml(track.performer)}${track.duration ? ` • ${formatTime(track.duration)}` : ''}</p>
+                    </div>
+                    <button class="del-btn text-gray-500 hover:text-red-400 size-11 transition rounded-full hover:bg-white/10 flex items-center justify-center shrink-0" aria-label="Remove from queue">
+                        <span class="material-symbols-rounded text-lg">close</span>
+                    </button>`;
+                el.onclick = (e) => {
+                    if (e.target.closest('.del-btn')) return deleteTrack(track.item_id);
+                    triggerHaptic('medium');
+                    fetch(`/stream/warmup/${track.file_unique_id}`).catch(() => {});
+                    sendCommand('jump', track.item_id);
+                };
+                container.appendChild(el);
+            });
+            filterQueue($('queue-search').value);
+        }
+
+        function filterQueue(query) {
+            const q = query.toLowerCase().trim();
+            document.querySelectorAll('#queue-list > div').forEach(el => {
+                el.style.display = !q || el.innerText.toLowerCase().includes(q) ? '' : 'none';
+            });
+        }
+
+        function deleteTrack(itemId) {
+            const remove = () => sendCommand('remove', itemId);
+            const question = 'Remove this song from the queue?';
+            if (initData && tg?.showConfirm) tg.showConfirm(question, ok => { if (ok) remove(); });
+            else if (confirm(question)) remove();
+        }
+
+        // ---------- Live connection ----------
+        let events = null;
+        function connect() {
+            events?.close();
+            const source = events = new EventSource(`/api/events/${SESSION_TOKEN}`);
+            source.onopen = refreshState;
+            source.onmessage = (e) => {
+                let event;
+                try { event = JSON.parse(e.data); } catch (err) { return; }
+                if (event.session_token !== SESSION_TOKEN) return;
+                if (event.type === 'state') applyState(event);
+                else if (event.type === 'new_track') loadQueue();
+                else if (event.type === 'device_count') $('device-count-val').innerText = event.count;
+            };
+            source.onerror = () => {
+                source.close();
+                setTimeout(() => { if (events === source) connect(); }, 2000);
+            };
+        }
+
+        async function start() {
+            if (tg) {
+                try {
+                    tg.ready();
+                    tg.expand();
+                    tg.BackButton?.onClick(() => switchView('player'));
+                } catch (e) {}
+            }
+            try {
+                const res = await fetch(`/api/control/access/${SESSION_TOKEN}`, {
+                    headers: { 'X-Telegram-Init-Data': initData }
+                });
+                if (res.ok && !(await res.json()).allowed) return $('no-access').classList.remove('hidden');
+            } catch (e) {}
+            syncClock();
+            loadQueue();
+            refreshState();
+            connect();
+            setInterval(renderPosition, 500);
+            setInterval(refreshState, 15000);
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') return;
+                syncClock();
+                connect();
+            });
+        }
+        start();
     </script>
 </body>
 </html>

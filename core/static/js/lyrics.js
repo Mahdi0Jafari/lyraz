@@ -73,7 +73,7 @@ function parseLRC(lrcText) {
         .map(l => l.trim())
         .filter(l => l.length > 0 && !l.startsWith('1 Contributor') && !l.endsWith('Contributors') && !l.endsWith('Lyrics'));
 
-    const currentDuration = (window.engines?.active?.duration) || (window.audio?.duration) || 180;
+    const currentDuration = window.currentSongLength || 180;
     const stepTime = currentDuration / Math.max(1, cleanLines.length);
 
     lyricsData = cleanLines.map((text, idx) => ({
@@ -98,16 +98,15 @@ function renderLyricsUI() {
         
         // قابلیت Seek با کلیک روی متن
         // این تابع حالا در player.js تعریف و اکسپورت شده است
-        p.onclick = () => {
-            if (window.seekToTime) {
+        // فقط در هاب عمومی؛ در هاب شخصی کنترل پخش دست صاحب هاب است
+        if (window.seekToTime) {
+            p.onclick = () => {
                 window.seekToTime(line.time);
-                
-                // افکت ویبره برای فیدبک لمسی (اگر مرورگر ساپورت کند)
                 if (navigator.vibrate) navigator.vibrate(20);
-            } else {
-                console.warn("Seek function not ready yet.");
-            }
-        };
+            };
+        } else {
+            p.style.cursor = 'default';
+        }
         
         lyricsPanel.appendChild(p);
     });
@@ -168,7 +167,6 @@ function toggleLyrics() {
         if(lyricsBtn) lyricsBtn.classList.add('text-primary'); 
         
         // سینک فوری برای اینکه کاربر معطل نشود
-        if(window.audio) syncLyrics(window.audio.currentTime);
     } else {
         // مخفی کردن پنل
         lyricsPanel.classList.add('opacity-0', 'pointer-events-none');

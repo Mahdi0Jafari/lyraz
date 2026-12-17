@@ -1,10 +1,5 @@
 // modules/state.js
 
-export const CONFIG = {
-    retryLimit: 3,
-    preloadGap: 15
-};
-
 /**
  * 🔥 V4 ANTI-BUG LOGIC: Token Authority Hierarchy
  * 1. URL Path (/live/xxxxxxx) -> Absolute Master
@@ -40,34 +35,9 @@ if (resolvedToken && resolvedToken !== storageToken) {
 }
 
 export const state = {
-    // شناسه‌های هاب
     sessionToken: resolvedToken,
-    hubStatus: window.HUB_STATUS || 'waiting', 
-    clientId: Math.random().toString(36).substring(2, 15),
-    
-    // وضعیت پخش
-    tracks: [],
-    currentIndex: 0,
-    isPlaying: false,
-    isDragging: false,
-    retryCount: 0,
-    
-    // تنظیمات تجربه کاربری
-    shuffle: false,
-    repeatMode: 'all', // 'off', 'all', 'one'
-    
-    // 🔥 لایه‌ی کنترل همگام‌سازی (Multi-Screen Sync)
-    isSyncing: false,       // وقتی سرور در حال آپدیت ماست، ریپورت به سرور را قفل می‌کند
-    serverTimeOffset: 0,    // اختلاف میلی‌ثانیه‌ای ساعت کلاینت و سرور
-    lastSyncTimestamp: 0,   // آخرین باری که وضعیت از دیتابیس خوانده شد
-    
-    // ریکاوری شبکه
-    recovery: {
-        active: false,
-        time: 0,
-        trackId: null,
-        wasPlaying: false
-    }
+    hubStatus: window.HUB_STATUS || 'waiting',
+    isDragging: false
 };
 
 console.log(`🚀 Hub State Initialized | Token: ${state.sessionToken} | Status: ${state.hubStatus}`);

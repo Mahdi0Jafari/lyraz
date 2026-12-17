@@ -3,6 +3,7 @@
 import html
 import json
 import logging
+import re
 import sqlite3
 import aiohttp
 import asyncio
@@ -11,6 +12,7 @@ from telegram import InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
 from core.config import Config
+from core.services.hub_auth import internal_headers
 from .database import (
     bot_db_exec, get_user_id, get_user_current_session, 
     get_session_info, get_settings, get_channel_template
@@ -35,11 +37,29 @@ async def notify_web_container(data_dict):
         
         timeout = aiohttp.ClientTimeout(total=2)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json={'message': sse_msg}) as response:
+            async with session.post(url, json={'message': sse_msg}, headers=internal_headers()) as response:
                 if response.status != 200:
                     logger.warning(f"Bridge returned status: {response.status}")
     except Exception as e:
         logger.error(f"Failed to bridge message to Web container: {e}")
+
+
+async def playback_command(token, action, payload=None):
+    """Run a playback command in the web container. Returns the new state, or None if it failed."""
+    try:
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "http://web:5000/internal/playback",
+                json={'token': token, 'action': action, 'payload': payload}, headers=internal_headers()
+            ) as response:
+                if response.status != 200:
+                    logger.error(f"Playback command {action} failed: HTTP {response.status}")
+                    return None
+                return (await response.json())['state']
+    except Exception as e:
+        logger.error(f"Playback command {action} failed: {e}")
+        return None
 
 
 # ==========================================
@@ -51,6 +71,14 @@ async def activate_session_and_notify(session_token, user_id, user_first_name, c
     1. Activates the Hub in the database (via thread).
     2. Notifies the web container to trigger Live Player UI asynchronously.
     """
+    # Never auto-create a Hub for a malformed token: an old player QR encoded "null",
+    # and everyone who scanned it ended up in one shared Hub that no player listens to.
+    if not re.fullmatch(r"[a-z0-9]{7}", session_token) and (
+        session_token in ("null", "undefined", "")
+        or not await asyncio.to_thread(get_session_info, session_token)
+    ):
+        return None
+
     # 1. Database Operations in Thread
     def db_ops():
         # تضمین وجود کاربر در جدول users تا ID کاربر هرگز None نشود
@@ -72,7 +100,8 @@ async def activate_session_and_notify(session_token, user_id, user_first_name, c
         is_new_admin = False
         
         # Scenario 1: Hub has no admin yet -> Current user becomes admin
-        if session['admin_id'] is None:
+        # (an active Hub without an owner is a public artist Hub; nobody may take that over)
+        if session['admin_id'] is None and session['status'] != 'active':
             bot_db_exec(
                 "UPDATE sessions SET status='active', admin_id=?, last_active_at=CURRENT_TIMESTAMP WHERE token=?", 
                 (internal_user_id, session_token)

@@ -1,3 +1,4 @@
+{%- set hub_name = session.device_name if session and session.device_name else ('Hub-' ~ token[:4] if token else 'Lyraz Hub') -%}
 <!DOCTYPE html>
 <html class="dark" lang="en" dir="ltr">
 <head>
@@ -225,7 +226,7 @@
                     <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                     <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
                 </span>
-                <span id="join-hub-name">{{ session.device_name if session and session.device_name else 'Lyraz Live Hub' }}</span>
+                <span id="join-hub-name">{{ hub_name }}</span>
             </div>
 
             <!-- 3D Sound Sphere Icon -->
@@ -238,7 +239,7 @@
             <div id="join-playing-state" class="w-full flex flex-col items-center">
                 <span class="text-[11px] uppercase font-mono tracking-widest text-emerald-400 font-bold mb-1.5 flex items-center gap-1.5">
                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping"></span>
-                    NOW PLAYING ON THIS HUB
+                    <span id="join-state-label">Now playing</span>
                 </span>
                 <h3 id="join-track-title" class="text-xl sm:text-2xl font-display font-extrabold text-white truncate max-w-xs mb-1">
                     Connecting to Sound Grid...
@@ -247,44 +248,44 @@
                     Lyraz Studio Master
                 </p>
 
-                <p class="text-xs text-gray-300/80 leading-relaxed mb-6 max-w-xs font-sans">
-                    You're joining this live listening room. Tap below to synchronize audio and listen live in 320kbps lossless sync with all devices.
+                <p id="join-description" class="text-sm text-gray-300 leading-relaxed mb-6 max-w-xs font-sans">
                 </p>
 
                 <!-- Join & Sync Action Button -->
                 <button id="btn-join-sync" onclick="window.joinLiveHubNow && window.joinLiveHubNow()" class="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-emerald-500 via-primary to-lime-400 hover:brightness-110 active:scale-95 text-black font-extrabold text-sm uppercase tracking-wider flex items-center justify-center gap-2.5 shadow-[0_10px_35px_rgba(29,185,84,0.4)] transition-all">
                     <i class="ri-headphone-fill text-xl"></i>
-                    <span>JOIN &amp; LISTEN LIVE</span>
+                    <span>Listen</span>
                 </button>
             </div>
 
             <!-- Idle State (When no song is playing) -->
             <div id="join-idle-state" class="w-full flex flex-col items-center hidden">
-                <h3 class="text-xl font-display font-bold text-white mb-2">Hub Ready &amp; Standing By</h3>
-                <p class="text-xs text-gray-400 mb-6 max-w-xs leading-relaxed font-sans">
-                    No tracks currently playing. Send Spotify tracks or YouTube links to start live synchronized streaming.
+                <h3 class="text-xl font-display font-bold text-white mb-2">Connected</h3>
+                <p id="join-idle-text" class="text-sm text-gray-300 mb-6 max-w-xs leading-relaxed font-sans">
+                    Turn on sound here, then send a song name or link in Telegram.
                 </p>
                 <button onclick="window.joinLiveHubNow && window.joinLiveHubNow()" class="w-full py-3.5 px-6 rounded-2xl bg-white/15 hover:bg-white/25 active:scale-95 text-white font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all border border-white/10 mb-3">
                     <i class="ri-login-circle-line text-lg"></i>
-                    <span>CONNECT &amp; ENABLE AUDIO</span>
+                    <span>Turn on sound</span>
                 </button>
-                <a href="https://t.me/{{ bot_username if bot_username else 'LyrazBot' }}" target="_blank" class="text-xs text-emerald-400 hover:underline flex items-center gap-1 font-mono">
+                <a id="join-telegram" data-hub-telegram href="https://t.me/{{ config.BOT_USERNAME }}{% if token %}?start=session_{{ token }}{% endif %}" target="_blank" rel="noopener" class="text-xs text-emerald-400 hover:underline flex items-center gap-1 font-mono">
                     <i class="ri-telegram-fill"></i>
-                    <span>Queue Tracks via Telegram</span>
+                    <span>Send a song in Telegram</span>
                 </a>
             </div>
 
             <button onclick="window.dismissJoinModal && window.dismissJoinModal()" class="mt-4 text-[11px] text-gray-500 hover:text-gray-300 font-mono transition">
-                Visualizer Only (Silent Mode)
+                Continue without sound
             </button>
 
         </div>
     </div>
 
     <script>
+        window.BOT_USERNAME = "{{ config.BOT_USERNAME }}";
         window.INJECTED_TOKEN = "{{ token|default('', true) }}";
         window.HUB_STATUS = "{{ session.status if session else 'waiting' }}";
-        window.HUB_NAME = "{{ session.device_name if session and session.device_name else 'Lyraz Hub' }}";
+        window.HUB_NAME = {{ hub_name|tojson }};
     </script>
 
     <div class="absolute inset-0 z-0 pointer-events-none">
@@ -293,23 +294,30 @@
     </div>
 
     <div id="login-overlay" class="absolute inset-0 z-50 flex flex-col items-center justify-center bg-black/95 backdrop-blur-3xl transition-opacity duration-700 p-6 {% if session and session.status == 'active' %}hidden opacity-0 pointer-events-none{% endif %}">
-        <div class="relative group cursor-pointer transform hover:scale-105 transition-transform duration-500">
-            <div class="absolute -inset-1 bg-gradient-to-r from-primary to-blue-500 rounded-[2.2rem] blur-xl opacity-40 group-hover:opacity-75 transition duration-1000"></div>
+        <!-- On a phone the QR would have to be scanned by the phone showing it, so Telegram comes first there -->
+        <div id="qr-block" class="relative hidden sm:block">
+            <div class="absolute -inset-1 bg-gradient-to-r from-primary to-blue-500 rounded-[2.2rem] blur-xl opacity-40"></div>
             <div class="relative bg-white p-5 rounded-[2rem] shadow-2xl mb-8 flex items-center justify-center">
                 <div id="qrcode" class="w-[55vw] h-[55vw] max-w-[220px] max-h-[220px] aspect-square flex items-center justify-center"></div>
             </div>
         </div>
         <h1 class="text-4xl lg:text-6xl font-display font-bold mb-4 tracking-tight text-white drop-shadow-lg text-center leading-tight">Start the Party</h1>
-        <div class="flex items-center gap-3 text-gray-300 bg-white/10 px-6 py-3 lg:px-8 lg:py-4 rounded-full border border-white/5 backdrop-blur-md animate-pulse-slow max-w-[90%] text-center">
-            <i class="ri-qr-scan-2-line text-primary text-2xl"></i>
-            <p class="text-sm lg:text-base font-medium">Scan to add music via <b>Telegram</b></p>
-        </div>
-        
-        <!-- Mobile Direct Connect Button -->
-        <a id="mobile-tg-link" href="https://t.me/LyrazBot" target="_blank" class="mt-4 sm:hidden flex items-center gap-2 bg-gradient-to-r from-primary to-emerald-500 text-black font-extrabold px-6 py-3 rounded-full shadow-xl active:scale-95 transition text-sm">
-            <i class="ri-telegram-fill text-lg"></i>
-            <span>Connect via Telegram</span>
+
+        <p class="hidden sm:block text-base lg:text-xl text-gray-300 text-center max-w-xl leading-relaxed">
+            Scan with your phone, choose Telegram and tap <b class="text-white">Start</b>,<br>then send a song name or link. It plays here.
+        </p>
+        <p class="sm:hidden text-base text-gray-300 text-center max-w-xs leading-relaxed">
+            Tap <b class="text-white">Start</b> in Telegram, send a song name or link, then come back here to listen.
+        </p>
+
+        <a data-hub-telegram href="https://t.me/{{ config.BOT_USERNAME }}" target="_blank" rel="noopener" class="mt-6 flex items-center gap-2 bg-primary text-black font-bold px-7 py-3.5 rounded-full active:scale-95 transition text-base sm:bg-transparent sm:text-gray-300 sm:hover:text-white sm:font-medium sm:text-sm sm:py-2 sm:mt-4">
+            <i class="ri-telegram-fill text-xl"></i>
+            <span class="sm:hidden">Connect Telegram</span>
+            <span class="hidden sm:inline">Or open Telegram on this device</span>
         </a>
+        <button type="button" onclick="document.getElementById('qr-block').classList.remove('hidden'); this.remove()" class="sm:hidden mt-3 px-4 py-3 text-sm text-gray-400 underline underline-offset-4">
+            Use another phone: show QR code
+        </button>
 
         <a href="/landing" class="mt-6 text-xs text-gray-400 hover:text-white flex items-center gap-1.5 bg-white/5 hover:bg-white/10 px-4 py-1.5 rounded-full border border-white/5 transition-all">
             <i class="ri-sparkling-fill text-primary text-sm"></i>
@@ -333,7 +341,7 @@
                     <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-primary"></span>
                 </span>
                 <span id="hub-display-name" class="font-bold text-xs sm:text-sm tracking-wider uppercase truncate max-w-[140px] sm:max-w-[200px] text-gray-200 font-mono">
-                    {{ session.device_name if session and session.device_name else 'Lyraz Hub' }}
+                    {{ hub_name }}
                 </span>
             </div>
 
@@ -385,7 +393,10 @@
 
                 <div class="w-full text-center space-y-1 sm:space-y-1.5 px-2">
                     <h2 id="track-title" class="text-xl sm:text-2xl lg:text-3xl xl:text-4xl font-display font-bold truncate leading-tight tracking-tight text-white drop-shadow-md">Ready to Play</h2>
-                    <p id="track-artist" class="text-sm sm:text-base lg:text-lg text-gray-400 truncate font-medium">Waiting for tracks...</p>
+                    <p id="track-artist" class="text-sm sm:text-base lg:text-lg text-gray-400 truncate font-medium">No songs yet</p>
+                    <a id="empty-hint" data-hub-telegram href="https://t.me/{{ config.BOT_USERNAME }}{% if token %}?start=session_{{ token }}{% endif %}" target="_blank" rel="noopener" class="inline-flex items-center gap-2 mt-3 px-5 py-3 rounded-full bg-white/10 hover:bg-white/20 text-sm font-semibold text-white transition">
+                        <i class="ri-telegram-fill text-primary text-lg"></i> Send a song in Telegram
+                    </a>
                     
                     <!-- Mobile Synchronized Lyrics Snippet Preview -->
                     <div id="mobile-lyric-preview" class="lg:hidden text-primary text-xs font-medium font-vazir h-5 truncate transition-all duration-300"></div>
@@ -416,10 +427,10 @@
                     <div class="w-full flex flex-col gap-4 sm:gap-6 lg:gap-8 mb-4 sm:mb-6 lg:mb-0">
                         
                         <div class="w-full group relative">
-                            <input type="range" id="seek-slider" min="0" max="100" value="0" step="0.1"
+                            <input type="range" id="seek-slider" data-mode="solo" aria-label="Position" min="0" max="100" value="0" step="0.1"
                                    class="absolute inset-0 w-full h-full opacity-0 z-20 cursor-pointer touch-manipulation">
                             
-                            <div class="relative h-2 sm:h-2.5 lg:h-3 bg-white/10 rounded-full overflow-hidden pointer-events-none transition-all duration-300 group-hover:h-3 lg:group-hover:h-4">
+                            <div class="relative h-2 sm:h-2.5 lg:h-3 bg-white/10 rounded-full overflow-hidden pointer-events-none transition-all duration-300">
                                 <div id="progress-fill" class="absolute h-full bg-primary rounded-full transition-all duration-100 w-0"></div>
                                 <div id="thumb" class="absolute h-full w-2.5 bg-white rounded-full shadow opacity-0 group-hover:opacity-100 transition-opacity"></div>
                             </div>
@@ -430,7 +441,37 @@
                             </div>
                         </div>
 
-                        <div class="flex items-center justify-between lg:justify-center gap-2 lg:gap-14 w-full">
+                        <!-- Hub with an owner: the owner controls the music from Telegram, this device only its own sound -->
+                        <div data-mode="hub" class="hidden w-full flex flex-col items-center gap-4">
+                            <p class="flex items-center gap-2 text-sm text-gray-300 text-center">
+                                <span id="listen-dot" class="size-2 rounded-full bg-gray-500 shrink-0"></span>
+                                <span id="listen-status"></span>
+                            </p>
+                            <button id="listen-btn" type="button" class="min-w-[200px] h-14 px-7 rounded-full font-bold text-base flex items-center justify-center gap-2 transition-colors active:scale-95">
+                                <i class="ri-play-fill text-2xl"></i><span>Listen</span>
+                            </button>
+                            <div class="flex items-center gap-2 w-full max-w-xs">
+                                <button id="mute-btn" type="button" aria-label="Mute" class="size-11 shrink-0 rounded-full flex items-center justify-center text-gray-300 hover:text-white hover:bg-white/10 transition">
+                                    <i class="ri-volume-up-line text-xl"></i>
+                                </button>
+                                <input id="my-volume" type="range" min="0" max="100" aria-label="Volume on this device" class="flex-1 h-11 accent-primary">
+                                <button type="button" aria-label="Adjust sound delay" aria-expanded="false" onclick="this.setAttribute('aria-expanded', document.getElementById('delay-panel').classList.toggle('hidden') ? 'false' : 'true')" class="size-11 shrink-0 rounded-full flex items-center justify-center text-gray-300 hover:text-white hover:bg-white/10 transition">
+                                    <i class="ri-equalizer-line text-xl"></i>
+                                </button>
+                            </div>
+                            <div id="delay-panel" class="hidden w-full max-w-xs rounded-2xl bg-white/5 p-4 text-center">
+                                <p class="text-sm text-gray-300 mb-3">Sound behind the others, for example on Bluetooth? Press + until it matches.</p>
+                                <div class="flex items-center justify-center gap-3">
+                                    <button type="button" aria-label="Play later" onclick="changeDelay(-20)" class="size-11 rounded-full bg-white/10 hover:bg-white/20 text-xl font-bold">−</button>
+                                    <output id="delay-value" class="w-20 font-mono text-sm">0 ms</output>
+                                    <button type="button" aria-label="Play earlier" onclick="changeDelay(20)" class="size-11 rounded-full bg-white/10 hover:bg-white/20 text-xl font-bold">+</button>
+                                    <button type="button" onclick="changeDelay(0)" class="h-11 px-3 text-sm text-gray-400 hover:text-white">Reset</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Public artist Hub: nobody else is listening along, so all controls are here -->
+                        <div data-mode="solo" class="hidden flex items-center justify-between lg:justify-center gap-2 lg:gap-14 w-full">
                             
                             <button id="btn-shuffle" class="text-gray-400 hover:text-white transition-all rounded-full p-2.5 sm:p-3 flex items-center justify-center active:scale-90" onclick="toggleShuffle()" title="Shuffle">
                                 <i class="ri-shuffle-line text-xl sm:text-2xl lg:text-3xl"></i>
@@ -534,8 +575,8 @@
         </section>
     </footer>
 
-    <script src="{{ url_for('static', filename='js/lyrics.js') }}?v=4.8"></script>
-    <script type="module" src="{{ url_for('static', filename='js/player.js') }}?v=4.8"></script>
+    <script src="{{ url_for('static', filename='js/lyrics.js') }}?v=5.0"></script>
+    <script type="module" src="{{ url_for('static', filename='js/player.js') }}?v=5.0"></script>
     
     <script>
         if(typeof isLyricsViewActive !== 'undefined') { isLyricsViewActive = true; }
@@ -562,13 +603,6 @@
             }
         }
         window.toggleMobileQueue = toggleMobileQueue;
-
-        function unlockAudio() {
-            if (window.engines?.active) {
-                window.engines.active.play().catch(() => {});
-            }
-        }
-        window.unlockAudio = unlockAudio;
 
         function copyHubDownloadLinks() {
             const token = window.INJECTED_TOKEN;

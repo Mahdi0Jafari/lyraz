@@ -1,0 +1,74 @@
+// modules/solo.js
+// Public artist Hubs have no owner: every visitor plays the songs they like, on their own.
+
+import { slots, loadSlot, resumeContext } from './audio.js?v=5.0';
+
+export function createSolo({ onSong, onTick, onPlaying, onBlocked, onModes }) {
+    const slot = slots[0];
+    const { el } = slot;
+    let tracks = [];
+    let index = 0;
+    let shuffle = false;
+    let repeat = 'all';
+
+    function load(i, autoplay) {
+        if (!tracks[i]) return;
+        index = i;
+        onSong(tracks[i], i);
+        loadSlot(slot, tracks[i].file_unique_id);
+        if (autoplay) play();
+    }
+
+    function play() {
+        if (!tracks[index]) return;
+        if (slot.key !== tracks[index].file_unique_id) loadSlot(slot, tracks[index].file_unique_id);
+        resumeContext();
+        el.play().catch(e => { if (e.name === 'NotAllowedError') onBlocked(); });
+    }
+
+    function nextIndex() {
+        if (shuffle && tracks.length > 1) {
+            let i;
+            do { i = Math.floor(Math.random() * tracks.length); } while (i === index);
+            return i;
+        }
+        if (index + 1 < tracks.length) return index + 1;
+        return repeat === 'off' ? -1 : 0;
+    }
+
+    function next() {
+        const i = nextIndex();
+        if (i === -1) el.pause();
+        else load(i, true);
+    }
+
+    const active = () => slot.key && slot.key === tracks[index]?.file_unique_id;
+    el.addEventListener('ended', () => {
+        if (!active()) return;
+        if (repeat === 'one') { el.currentTime = 0; play(); } else next();
+    });
+    el.addEventListener('timeupdate', () => { if (active()) onTick(el.currentTime, el.duration || tracks[index].duration || 0); });
+    el.addEventListener('play', () => { if (active()) onPlaying(true); });
+    el.addEventListener('pause', () => { if (active()) onPlaying(false); });
+
+    return {
+        setTracks(list) {
+            const first = tracks.length === 0;
+            tracks = list;
+            if (first && tracks.length) load(0, false);
+        },
+        play, next,
+        toggle() { el.paused ? play() : el.pause(); },
+        prev() { load((index - 1 + tracks.length) % tracks.length, true); },
+        select(i) { load(i, true); },
+        seek(seconds) { if (isFinite(seconds) && el.duration) el.currentTime = Math.max(0, Math.min(seconds, el.duration)); },
+        toggleShuffle() { shuffle = !shuffle; onModes(shuffle, repeat); },
+        toggleRepeat() {
+            const modes = ['off', 'all', 'one'];
+            repeat = modes[(modes.indexOf(repeat) + 1) % modes.length];
+            onModes(shuffle, repeat);
+        },
+        get index() { return index; },
+        get audio() { return el; },
+    };
+}

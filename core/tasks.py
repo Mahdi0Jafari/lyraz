@@ -20,6 +20,7 @@ from telegram.request import HTTPXRequest
 
 from core.config import Config
 from core.services import request_log
+from core.services.hub_auth import internal_headers
 from core.services.youtube import YouTubeService
 from core.services.bot.database import bot_db_exec, get_user_id
 from core.services.metadata import metadata_service
@@ -71,7 +72,7 @@ def notify_web_bridge(data_dict):
     try:
         url = "http://web:5000/internal/announce"
         sse_msg = f"data: {json.dumps(data_dict)}\n\n"
-        requests.post(url, json={'message': sse_msg}, timeout=2)
+        requests.post(url, json={'message': sse_msg}, headers=internal_headers(), timeout=2)
     except Exception as e:
         logger.error(f"Bridge notification failed: {e}")
 

@@ -1,12 +1,11 @@
 # core/routes/control.py
 
 import time
-import json
-import uuid
 import logging
 from flask import Blueprint, render_template, jsonify, request
 from core.models import get_db
-from core.sse import announcer
+from core.services import playback
+from core.services.hub_auth import telegram_user_id
 
 control_bp = Blueprint('control', __name__)
 logger = logging.getLogger(__name__)
@@ -23,13 +22,7 @@ def remote_ui(token):
     session = db.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
     
     if not session:
-        return """
-        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; background:#121212; color:white; font-family:sans-serif; text-align:center;">
-            <h1 style="color:#e74c3c; font-size:4rem; margin-bottom: 0;">🚫</h1>
-            <h2>Hub Not Found</h2>
-            <p style="color:#888;">This Hub is invalid or has been deleted.</p>
-        </div>
-        """, 404
+        return render_template('hub_not_found.html', token=token), 404
     
     from flask import make_response
     from core.sse import announcer
@@ -85,33 +78,6 @@ def get_queue(token):
         return jsonify({'error': 'Internal Server Error', 'details': str(e)}), 500
 
 
-@control_bp.route('/api/control/mark_played', methods=['POST'])
-def mark_played():
-    """تغییر وضعیت آهنگ به 'پخش شده' در صف"""
-    data = request.json
-    if not data: return jsonify({'status': 'error', 'message': 'No data'}), 400
-
-    token = data.get('token')
-    unique_id = data.get('file_unique_id')
-    db = get_db()
-    
-    try:
-        track = db.execute("SELECT id FROM tracks WHERE file_unique_id = ?", (unique_id,)).fetchone()
-        if track:
-            db.execute("""
-                UPDATE playlist_items 
-                SET is_played = 1 
-                WHERE session_token = ? AND track_id = ?
-            """, (token, track['id']))
-            db.commit()
-            return jsonify({'status': 'success'})
-        else:
-            return jsonify({'status': 'error', 'message': 'Track not found'}), 404
-    except Exception as e:
-        logger.error(f"Mark Played Error: {e}")
-        return jsonify({'status': 'error', 'message': str(e)}), 500
-
-
 @control_bp.route('/api/sync/time', methods=['GET'])
 def sync_server_time():
     """
@@ -124,124 +90,46 @@ def sync_server_time():
 
 
 # ==========================================
-# ⚡️ THE STATE MACHINE (Command & Sync)
+# ⚡️ PLAYBACK (state lives in core/services/playback.py)
 # ==========================================
+
+def sender_owns_hub(token):
+    return playback.is_owner(token, telegram_user_id(request.headers.get('X-Telegram-Init-Data')))
+
+
+@control_bp.route('/api/control/access/<token>')
+def check_access(token):
+    """The remote asks this first, to show controls only to the person who can use them."""
+    return jsonify({'allowed': sender_owns_hub(token)})
+
+
 @control_bp.route('/api/control/command', methods=['POST'])
 def send_command():
-    """
-    دریافت فرمان از ریموت، آپدیت وضعیت دیتابیس و برودکست به تمام پلیرها.
-    تجهیز شده به سیستم PTP + Cristian's NTP با مهلت زمان‌بندی پویا (Scheduled Playback Deadline).
-    """
-    data = request.json
-    if not data: return jsonify({'status': 'error'}), 400
-
+    """Only the Hub owner, verified by Telegram's signature, controls playback."""
+    data = request.get_json(silent=True) or {}
     token = data.get('token')
-    cmd = data.get('action') or data.get('command')   
-    payload = data.get('payload') 
-    
-    if not token or not cmd:
+    if not token or not sender_owns_hub(token):
+        return jsonify({'status': 'error', 'message': 'Only the Hub owner can control playback.'}), 403
+    try:
+        state = playback.command(token, data.get('action'), data.get('payload'))
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+    return jsonify({'status': 'success', 'state': state})
+
+
+@control_bp.route('/api/playback/ready', methods=['POST'])
+def listener_ready():
+    """A player with sound enabled is here: starts a Hub that has songs waiting but nothing playing."""
+    state = playback.listener_ready((request.get_json(silent=True) or {}).get('token'))
+    return jsonify(state) if state else (jsonify({'status': 'error'}), 404)
+
+
+@control_bp.route('/api/playback/length', methods=['POST'])
+def report_length():
+    """Real length of the current or next song, so every player moves on at the same moment."""
+    data = request.get_json(silent=True) or {}
+    try:
+        playback.report_length(data.get('token'), int(data.get('item_id')), float(data.get('seconds')))
+    except (TypeError, ValueError):
         return jsonify({'status': 'error'}), 400
-
-    db = get_db()
-    logger.info(f"📱 Command: {cmd} | Payload: {payload} | Token: {token}")
-
-    try:
-        with db:
-            if cmd == 'remove' and payload:
-                db.execute("DELETE FROM playlist_items WHERE id = ? AND session_token = ?", (payload, token))
-
-            server_now = time.time()
-            action_id = str(uuid.uuid4()) 
-            
-            current_session = db.execute("SELECT seek_position, play_status, sync_timestamp FROM sessions WHERE token = ?", (token,)).fetchone()
-            base_seek = current_session['seek_position'] if current_session else 0.0
-
-            # Instant real-time execution with server timestamp anchor
-            scheduled_at = None
-            
-            if cmd in ['play', 'pause', 'toggle', 'seek']:
-                if cmd == 'play':
-                    new_status = 'playing'
-                elif cmd == 'pause':
-                    new_status = 'paused'
-                elif cmd == 'toggle':
-                    new_status = 'paused' if (current_session and current_session['play_status'] == 'playing') else 'playing'
-                else:
-                    new_status = None
-                
-                if new_status:
-                    db.execute("UPDATE sessions SET play_status = ?, sync_timestamp = ? WHERE token = ?", (new_status, server_now, token))
-                
-                if cmd == 'seek':
-                    base_seek = float(payload)
-                    db.execute("UPDATE sessions SET seek_position = ?, sync_timestamp = ? WHERE token = ?", (base_seek, server_now, token))
-
-        # برودکست فرمان با اطلاعات دقیق زمان و موقعیت آهنگ
-        msg_data = {
-            'type': 'command',
-            'action': cmd,
-            'payload': payload,             # مقدار درخواستی کاربر
-            'base_seek': base_seek,         # موقعیت تایید شده آهنگ در لحظه ثبت
-            'session_token': token,
-            'action_id': action_id,           
-            'server_now': server_now,       # زمان دقیق ثبت فرمان در سرور
-            'scheduled_at': scheduled_at    # مهلت زمان‌بندی شده برای پلی همزمان
-        }
-        announcer.announce(f"data: {json.dumps(msg_data)}\n\n")
-        
-        return jsonify({
-            'status': 'success', 
-            'action_id': action_id
-        })
-    except Exception as e:
-        logger.error(f"Command Error: {e}")
-        return jsonify({'status': 'error'}), 500
-
-
-@control_bp.route('/api/control/report_status', methods=['POST'])
-def report_status():
-    """
-    پلیر اصلی این متد را مرتباً صدا می‌زند تا وضعیت دقیق خود را به سرور گزارش دهد.
-    """
-    data = request.json
-    if not data: return jsonify({'status': 'error'}), 400
-
-    token = data.get('token')
-    unique_id = data.get('file_unique_id')
-    is_playing = data.get('is_playing')
-    current_time = data.get('current_time')
-    
-    db = get_db()
-    sync_time = time.time()
-
-    try:
-        track = db.execute("SELECT id FROM tracks WHERE file_unique_id = ?", (unique_id,)).fetchone()
-        track_id = track['id'] if track else None
-
-        play_status = 'playing' if is_playing else 'paused'
-        
-        db.execute("""
-            UPDATE sessions 
-            SET play_status = ?, current_track_id = ?, seek_position = ?, sync_timestamp = ?, last_active_at = CURRENT_TIMESTAMP
-            WHERE token = ?
-        """, (play_status, track_id, current_time, sync_time, token))
-        db.commit()
-
-        msg = {
-            'type': 'status_update',
-            'session_token': token,
-            'server_now': sync_time,
-            'payload': {
-                'client_id': data.get('client_id'),
-                'file_unique_id': unique_id,
-                'is_playing': is_playing,
-                'current_time': current_time,
-                'duration': data.get('duration')
-            }
-        }
-        announcer.announce(f"data: {json.dumps(msg)}\n\n")
-        
-        return jsonify({'status': 'ok'})
-    except Exception as e:
-        logger.error(f"Report Status Error: {e}")
-        return jsonify({'status': 'error'}), 500
+    return jsonify({'status': 'ok'})

@@ -3,7 +3,7 @@
  * Optimized for Flaky Networks & Smart TVs
  */
 
-const CACHE_NAME = 'Lyraz-player-v4-8';
+const CACHE_NAME = 'Lyraz-player-v5-0';
 // فقط فایل‌های استاتیک که برای لود شدن ظاهر پلیر حیاتی هستند
 const ASSETS_TO_CACHE = [
     '/',
@@ -11,6 +11,9 @@ const ASSETS_TO_CACHE = [
     '/static/js/player.js',
     '/static/js/lyrics.js',
     '/static/js/modules/audio.js',
+    '/static/js/modules/clock.js',
+    '/static/js/modules/follower.js',
+    '/static/js/modules/solo.js',
     '/static/js/modules/network.js',
     '/static/js/modules/state.js',
     '/static/js/modules/ui.js',

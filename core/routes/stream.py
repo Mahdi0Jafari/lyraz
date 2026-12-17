@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 # 🔥 استفاده از سرویس مرکزی متادیتا به جای کدهای تکراری
 from core.services.metadata import metadata_service
+from core.services import playback
 
 stream_bp = Blueprint('stream', __name__)
 logger = logging.getLogger(__name__)
@@ -43,51 +44,20 @@ def live_player(token):
     session = db.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
     
     if not session:
-        return """
-        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; background:#121212; color:white; font-family:sans-serif; text-align:center;">
-            <h1 style="color:#e74c3c; font-size:4rem; margin-bottom: 0;">🚫</h1>
-            <h2>Hub Not Found</h2>
-            <p style="color:#888;">This Hub is invalid or has been deleted.</p>
-        </div>
-        """, 404
+        return render_template('hub_not_found.html', token=token), 404
         
     return render_template('index.html', token=token, session=session)
 
 
 @stream_bp.route('/api/stream/state/<token>')
 def get_hub_state(token):
-    """استخراج وضعیت فعلی (State Recovery)"""
-    db = get_db()
-    query = """
-        SELECT 
-            s.play_status, s.seek_position, s.sync_timestamp,
-            t.file_unique_id, t.duration
-        FROM sessions s
-        LEFT JOIN tracks t ON s.current_track_id = t.id
-        WHERE s.token = ?
-    """
-    state = db.execute(query, (token,)).fetchone()
-    
-    if not state or not state['file_unique_id']:
-        return jsonify({"status": "idle"})
-        
-    current_server_time = time.time()
-    time_passed = current_server_time - state['sync_timestamp'] if state['sync_timestamp'] else 0
-    
-    real_position = state['seek_position']
-    if state['play_status'] == 'playing':
-        real_position += time_passed
-        
-    if state['duration'] and real_position > state['duration']:
-        real_position = state['duration']
-
-    return jsonify({
-        "status": "active",
-        "file_unique_id": state['file_unique_id'],
-        "is_playing": state['play_status'] == 'playing',
-        "seek_position": real_position,
-        "server_time": current_server_time
-    })
+    """Current playback state; the server clock is in `server_now`."""
+    state = playback.get_state(token)
+    if not state:
+        return jsonify({'status': 'error'}), 404
+    response = jsonify(state)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 # ==========================================

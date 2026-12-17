@@ -1,5 +1,5 @@
 // modules/ui.js
-import { state } from './state.js?v=4.7';
+import { state } from './state.js?v=5.0';
 
 // کش کردن المنت‌ها
 export const elements = {
@@ -62,6 +62,12 @@ function applyDynamicTheme(imgEl) {
             r = Math.floor(r / count);
             g = Math.floor(g / count);
             b = Math.floor(b / count);
+            // The colour is used for text on black, so a dark cover needs a lighter version of it
+            const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if (luminance < 130) {
+                const mix = (130 - luminance) / (255 - luminance);
+                [r, g, b] = [r, g, b].map(c => Math.round(c + (255 - c) * mix));
+            }
         } else {
             r = 29; g = 185; b = 84; 
         }
@@ -77,6 +83,7 @@ function applyDynamicTheme(imgEl) {
 // ==========================================
 
 export function updatePlayerInfo(track) {
+    document.getElementById('empty-hint')?.classList.add('hidden');
     elements.title.innerText = track.title;
     elements.artist.innerText = track.performer;
     
@@ -132,12 +139,12 @@ function escapeHtml(str) {
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-export function renderPlaylist(tracks, loadTrackCallback) {
+export function renderPlaylist(tracks, onSelect, activeIndex) {
     elements.playlistContainer.innerHTML = "";
     tracks.forEach((track, i) => {
         const div = document.createElement('div');
-        div.className = `track-item flex items-center gap-3.5 sm:gap-4 p-2.5 sm:p-3 rounded-xl cursor-pointer hover:bg-white/5 transition border border-transparent group select-none`;
-        div.onclick = () => loadTrackCallback(i);
+        div.className = `track-item flex items-center gap-3.5 sm:gap-4 p-2.5 sm:p-3 rounded-xl ${onSelect ? 'cursor-pointer hover:bg-white/5' : ''} transition border border-transparent group select-none`;
+        if (onSelect) div.onclick = () => onSelect(i);
         
         const safeTitle = escapeHtml(track.title);
         const safePerformer = escapeHtml(track.performer);
@@ -154,7 +161,7 @@ export function renderPlaylist(tracks, loadTrackCallback) {
                      loading="lazy" 
                      crossOrigin="Anonymous" 
                      onerror="this.onerror=null; this.src='/cover/default';">
-                <div class="absolute inset-0 bg-black/50 rounded-lg flex items-center justify-center opacity-0 group-hover:opacity-100 transition"><i class="ri-play-fill text-white"></i></div>
+                ${onSelect ? '<div class="absolute inset-0 bg-black/50 rounded-lg flex items-center justify-center opacity-0 group-hover:opacity-100 transition"><i class="ri-play-fill text-white"></i></div>' : ''}
             </div>
             <div class="flex-1 min-w-0">
                 <h4 class="text-xs sm:text-sm font-semibold truncate text-gray-200 group-hover:text-white transition">${safeTitle}</h4>
@@ -173,7 +180,7 @@ export function renderPlaylist(tracks, loadTrackCallback) {
         `;
         elements.playlistContainer.appendChild(div);
     });
-    updateActiveItem(state.currentIndex);
+    updateActiveItem(activeIndex);
     if(elements.trackCount) elements.trackCount.innerText = tracks.length;
     const mobCount = document.getElementById('mobile-queue-count');
     if(mobCount) mobCount.innerText = tracks.length;
@@ -184,13 +191,18 @@ export function updateActiveItem(index) {
     const items = elements.playlistContainer.children;
     if (items[index]) {
         items[index].classList.add('active', 'bg-white/10', 'border-white/10');
-        items[index].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        // Scroll the list only: scrollIntoView would also slide the hidden queue drawer onto the page
+        const list = elements.playlistContainer;
+        const offset = items[index].getBoundingClientRect().top - list.getBoundingClientRect().top;
+        if (offset < 0 || offset + items[index].offsetHeight > list.clientHeight) {
+            list.scrollTo({ top: list.scrollTop + offset - list.clientHeight / 3, behavior: 'smooth' });
+        }
     }
 }
 
-export function updateControlButtons() {
+export function updateControlButtons(shuffle, repeatMode) {
     if (elements.btnShuffle) {
-        if (state.shuffle) {
+        if (shuffle) {
             elements.btnShuffle.classList.add('text-primary', 'relative');
             elements.btnShuffle.classList.remove('text-gray-600');
         } else {
@@ -203,13 +215,13 @@ export function updateControlButtons() {
         const iconOne = elements.btnRepeat.querySelector('.ri-repeat-one-line');
         
         elements.btnRepeat.classList.remove('text-primary', 'text-gray-600');
-        if (state.repeatMode === 'off') {
+        if (repeatMode === 'off') {
             elements.btnRepeat.classList.add('text-gray-600');
             iconNormal?.classList.remove('hidden');
             iconOne?.classList.add('hidden');
         } else {
             elements.btnRepeat.classList.add('text-primary');
-            if (state.repeatMode === 'one') {
+            if (repeatMode === 'one') {
                 iconNormal?.classList.add('hidden');
                 iconOne?.classList.remove('hidden');
             } else {
@@ -243,17 +255,27 @@ export function showLoginQR(url) {
             qrEl.style.display = 'block';
         }
 
-        const mobTgBtn = document.getElementById('mobile-tg-link');
-        if (mobTgBtn && url) mobTgBtn.href = url;
     }
+    setTelegramLinks();
+}
+
+// Every "open Telegram" link must carry the Hub token, or the bot can't tell which player to connect
+export function setTelegramLinks() {
+    if (!state.sessionToken) return;
+    const url = `https://t.me/${window.BOT_USERNAME || 'LyrazBot'}?start=session_${state.sessionToken}`;
+    document.querySelectorAll('[data-hub-telegram]').forEach(a => { a.href = url; });
 }
 
 export function unlockInterface(admin) {
+    setTelegramLinks();
     elements.loginOverlay.style.opacity = '0';
     setTimeout(() => { elements.loginOverlay.style.display = 'none'; }, 700);
     elements.mainPlayer.classList.remove('opacity-0', 'scale-95');
     
-    if(elements.adminName) elements.adminName.innerText = admin.device_display_name || admin.name;
+    const hubName = admin.device_display_name || admin.name;
+    if (elements.adminName) elements.adminName.innerText = hubName;
+    const header = document.getElementById('hub-display-name');
+    if (header) header.innerText = hubName;
     if(elements.adminBadge) elements.adminBadge.classList.remove('hidden');
     
     if (elements.cornerQr) {
@@ -271,4 +293,63 @@ function formatTime(s) {
     const m = Math.floor(s / 60); 
     const sc = Math.floor(s % 60); 
     return `${m}:${sc < 10 ? '0' : ''}${sc}`; 
+}
+
+// ==========================================
+// 🎧 Listener view: the Hub owner controls the music, this device only its own sound
+// ==========================================
+
+export function setMode(mode) {
+    document.querySelectorAll('[data-mode]').forEach(el => el.classList.toggle('hidden', el.dataset.mode !== mode));
+    document.body.dataset.playback = mode;
+}
+
+export const songsWaiting = (count) => `${count} song${count === 1 ? '' : 's'} waiting`;
+
+export function clearPlayerInfo(waiting = 0) {
+    elements.title.innerText = 'Ready to Play';
+    elements.artist.innerText = waiting ? songsWaiting(waiting) : 'No songs yet';
+    elements.trackAdder?.classList.add('hidden');
+    if (elements.trackAdder) elements.trackAdder.style.display = 'none';
+    elements.cover.src = '/cover/default';
+    elements.progressFill.style.width = '0%';
+    elements.currTime.innerText = '0:00';
+    elements.totalTime.innerText = '--:--';
+    document.getElementById('empty-hint')?.classList.toggle('hidden', waiting > 0);
+}
+
+let shownStatus = '';
+export function showListening({ status, host, joined, pausedHere, waiting }) {
+    const key = [status, host, joined, pausedHere, waiting].join('|');
+    if (key === shownStatus) return;
+    shownStatus = key;
+
+    const who = host || 'The host';
+    const listening = joined && !pausedHere;
+    let text = `Live · ${who} controls the music`;
+    if (pausedHere) text = 'Paused on this device only';
+    else if (status === 'paused') text = `${who} paused the music`;
+    else if (status === 'stop') text = waiting && !joined ? 'Press Listen to start the music' : 'Waiting for the next song';
+    else if (!joined) text = 'Live · sound is off on this device';
+    document.getElementById('listen-status').textContent = text;
+    document.getElementById('listen-dot').classList.toggle('bg-primary', listening && status === 'playing');
+    document.getElementById('listen-dot').classList.toggle('bg-gray-500', !(listening && status === 'playing'));
+
+    const button = document.getElementById('listen-btn');
+    // Nothing plays, so there is nothing to pause (hidden in place: the layout stays still)
+    button.classList.toggle('invisible', listening && status !== 'playing');
+    const live = joined && pausedHere;
+    button.querySelector('span').textContent = listening ? 'Pause for me' : live ? 'Back to live' : 'Listen';
+    button.querySelector('i').className = `${listening ? 'ri-pause-fill' : 'ri-play-fill'} text-2xl`;
+    button.classList.toggle('bg-primary', !listening);
+    button.classList.toggle('text-black', !listening);
+    button.classList.toggle('bg-white/10', listening);
+    button.classList.toggle('text-white', listening);
+}
+
+export function showVolume(value, muted) {
+    document.getElementById('my-volume').value = muted ? 0 : value;
+    document.getElementById('mute-btn').querySelector('i').className =
+        `${muted || value === 0 ? 'ri-volume-mute-line' : 'ri-volume-up-line'} text-xl`;
+    document.getElementById('mute-btn').setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
 }

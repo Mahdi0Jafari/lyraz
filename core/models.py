@@ -168,6 +168,16 @@ def init_db():
                 FOREIGN KEY(current_track_id) REFERENCES tracks(id) ON DELETE SET NULL
             )''')
             
+            for col, col_type in [
+                ('current_item_id', 'INTEGER'), ('next_item_id', 'INTEGER'),
+                ('shuffle', 'BOOLEAN DEFAULT 0'), ('repeat_mode', "TEXT DEFAULT 'all'"),
+                ('hub_volume', 'INTEGER DEFAULT 100'), ('state_version', 'INTEGER DEFAULT 0'),
+            ]:
+                try:
+                    c.execute(f"ALTER TABLE sessions ADD COLUMN {col} {col_type}")
+                except sqlite3.OperationalError:
+                    pass  # already there
+
             # 5. Playlist Items Table (Queue Management)
             c.execute('''CREATE TABLE IF NOT EXISTS playlist_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

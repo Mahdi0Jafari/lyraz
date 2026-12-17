@@ -35,7 +35,7 @@ from .texts import t, hub_name, hub_html, no_hub_prompt, site_button, search_but
 from .logic import (
     process_track_and_queue, 
     activate_session_and_notify,
-    notify_web_container
+    playback_command
 )
 
 logger = logging.getLogger(__name__)
@@ -721,7 +721,7 @@ async def render_queue_info(user_id, token):
         
         conn = get_db_connection()
         if not conn:
-            return [], is_admin, d_name, is_playing
+            return [], is_admin, d_name, is_playing, session
         try:
             rows = conn.execute("""
                 SELECT pi.id as item_id, t.title, t.performer, pi.is_played 
@@ -730,12 +730,12 @@ async def render_queue_info(user_id, token):
                 WHERE pi.session_token = ?
                 ORDER BY pi.id ASC
             """, (token,)).fetchall()
-            return [dict(r) for r in rows], is_admin, d_name, is_playing
+            return [dict(r) for r in rows], is_admin, d_name, is_playing, session
         except Exception as e:
             logger.error(f"Error fetching queue items from DB: {e}")
-            return [], is_admin, d_name, is_playing
+            return [], is_admin, d_name, is_playing, session
 
-    items, is_admin, d_name, is_playing = await asyncio.to_thread(get_data)
+    items, is_admin, d_name, is_playing, session = await asyncio.to_thread(get_data)
 
     def safe_text(val, fallback="Unknown"):
         if not val:
@@ -743,9 +743,13 @@ async def render_queue_info(user_id, token):
         return html.escape(str(val))
 
     safe_hub = safe_text(d_name, f"Hub-{token[:4]}")
-    active_items = [it for it in items if not it.get('is_played')]
-    played_items = [it for it in items if it.get('is_played')]
-    has_active = len(active_items) > 0
+    current = next((it for it in items if it['item_id'] == (session or {}).get('current_item_id')), None)
+    upcoming = [it for it in items if not it.get('is_played') and it is not current]
+    next_item = next((it for it in items if it['item_id'] == (session or {}).get('next_item_id')), None)
+    if next_item and next_item is not current:
+        upcoming = [next_item] + [it for it in upcoming if it is not next_item]
+    played_items = [it for it in items if it.get('is_played') and it is not current and it is not next_item]
+    has_active = bool(current or upcoming)
 
     if not items:
         text = (
@@ -757,21 +761,19 @@ async def render_queue_info(user_id, token):
 
     text = f"📋 <b>Queue: {safe_hub}</b>\n\n"
 
-    if active_items:
-        current = active_items[0]
-        cur_title = safe_text(current.get('title'), 'Unknown Track')
-        cur_artist = safe_text(current.get('performer'), 'Unknown Artist')
-        text += f"▶️ <b>Now playing</b>\n   🎵 <b>{cur_title}</b> — <i>{cur_artist}</i>\n\n"
-        
-        upcoming = active_items[1:10]
+    if has_active:
+        if current:
+            text += f"{'▶️ <b>Now playing</b>' if is_playing else '⏸ <b>Paused</b>'}\n"
+            text += f"   🎵 <b>{safe_text(current.get('title'), 'Unknown Track')}</b> — "
+            text += f"<i>{safe_text(current.get('performer'), 'Unknown Artist')}</i>\n\n"
         if upcoming:
             text += "⏳ <b>Up next</b>\n"
-            for i, it in enumerate(upcoming, 1):
+            for i, it in enumerate(upcoming[:9], 1):
                 t_title = safe_text(it.get('title'), 'Unknown Track')
                 t_artist = safe_text(it.get('performer'), 'Unknown Artist')
                 text += f"   {i}. <b>{t_title}</b> — <i>{t_artist}</i>\n"
-            if len(active_items) > 10:
-                text += f"\n<i>... and {len(active_items) - 10} more in queue</i>\n"
+            if len(upcoming) > 9:
+                text += f"\n<i>... and {len(upcoming) - 9} more in queue</i>\n"
     else:
         text += "⏹ All songs have finished playing.\n\n"
 
@@ -785,7 +787,7 @@ async def render_queue_info(user_id, token):
         if len(played_items) > 5:
             text += f"   <i>(+ {len(played_items) - 5} earlier tracks)</i>\n"
 
-    if not active_items:
+    if not has_active:
         text += "\nSend another song to keep going."
 
     markup = get_queue_keyboard(token, is_admin=is_admin, total_items=len(items), has_active=has_active, is_playing=is_playing)
@@ -1077,6 +1079,22 @@ SELF_ANSWERING_CALLBACKS = (
     "q_clearyes_", "q_toggle_", "leave_", "select_", "hubrmyes_"
 )
 
+async def run_hub_command(query, user_id, token, action, done_text, refused_text):
+    """Playback button under the queue message. The web container holds the state and tells the players."""
+    def owns():
+        session = get_session_info(token)
+        return bool(session and session['admin_id'] and session['admin_id'] == get_user_id(user_id))
+
+    if not await asyncio.to_thread(owns):
+        await query.answer(refused_text, show_alert=True)
+        return
+    state = await playback_command(token, action)
+    if not state:
+        await query.answer("The player didn't respond. Try again in a moment.", show_alert=True)
+        return
+    await query.answer(done_text or ("▶️ Playing" if state['status'] == 'playing' else "⏸ Paused"))
+    await show_queue_in_place(query, user_id, token)
+
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
@@ -1211,38 +1229,8 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer()
 
     elif data.startswith("q_skip_"):
-        target_token = data.replace("q_skip_", "")
-        def do_skip_db():
-            internal_uid = get_user_id(user.id)
-            session = get_session_info(target_token)
-            is_admin = (session['admin_id'] == internal_uid) if session else False
-            if not is_admin:
-                return False
-            conn = get_db_connection()
-            if not conn:
-                return False
-            try:
-                with conn:
-                    row = conn.execute("SELECT id FROM playlist_items WHERE session_token = ? AND is_played = 0 ORDER BY id ASC LIMIT 1", (target_token,)).fetchone()
-                    if row:
-                        conn.execute("UPDATE playlist_items SET is_played = 1 WHERE id = ?", (row[0],))
-                return True
-            except Exception as e:
-                logger.error(f"Error skipping track in DB: {e}")
-                return False
-
-        allowed = await asyncio.to_thread(do_skip_db)
-        if not allowed:
-            await query.answer("Only the Hub owner can skip songs.", show_alert=True)
-            return
-
-        await notify_web_container({
-            'type': 'command',
-            'action': 'next',
-            'session_token': target_token
-        })
-        await query.answer("⏭ Skipped")
-        await show_queue_in_place(query, user.id, target_token)
+        await run_hub_command(query, user.id, data.removeprefix("q_skip_"), 'next',
+                              "⏭ Skipped", "Only the Hub owner can skip songs.")
 
     elif data.startswith("q_refresh_"):
         target_token = data.replace("q_refresh_", "")
@@ -1259,73 +1247,12 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("q_clearyes_"):
-        target_token = data.replace("q_clearyes_", "")
-        def do_clear_db():
-            internal_uid = get_user_id(user.id)
-            session = get_session_info(target_token)
-            is_admin = (session['admin_id'] == internal_uid) if session else False
-            if not is_admin:
-                return False
-            conn = get_db_connection()
-            if not conn:
-                return False
-            try:
-                with conn:
-                    conn.execute("DELETE FROM playlist_items WHERE session_token = ?", (target_token,))
-                return True
-            except Exception as e:
-                logger.error(f"Error clearing queue in DB: {e}")
-                return False
-
-        allowed = await asyncio.to_thread(do_clear_db)
-        if not allowed:
-            await query.answer("Only the Hub owner can clear the queue.", show_alert=True)
-            return
-
-        await notify_web_container({
-            'type': 'command',
-            'action': 'clear_queue',
-            'session_token': target_token
-        })
-        await query.answer("🗑 Queue cleared")
-        await show_queue_in_place(query, user.id, target_token)
+        await run_hub_command(query, user.id, data.removeprefix("q_clearyes_"), 'clear_queue',
+                              "🗑 Queue cleared", "Only the Hub owner can clear the queue.")
 
     elif data.startswith("q_toggle_"):
-        target_token = data.replace("q_toggle_", "")
-        def toggle_playback_db():
-            internal_uid = get_user_id(user.id)
-            session = get_session_info(target_token)
-            is_admin = (session['admin_id'] == internal_uid) if session else False
-            if not is_admin:
-                return False, None
-            conn = get_db_connection()
-            if not conn:
-                return False, None
-            try:
-                cur_status = session.get('play_status', 'playing') if session else 'playing'
-                new_status = 'paused' if cur_status == 'playing' else 'playing'
-                with conn:
-                    conn.execute("UPDATE sessions SET play_status = ?, sync_timestamp = ? WHERE token = ?", (new_status, time.time(), target_token))
-                return True, new_status
-            except Exception as e:
-                logger.error(f"Error toggling playback in DB: {e}")
-                return False, None
-
-        allowed, new_status = await asyncio.to_thread(toggle_playback_db)
-        if not allowed or not new_status:
-            await query.answer("Only the Hub owner can pause or play.", show_alert=True)
-            return
-
-        cmd_action = 'pause' if new_status == 'paused' else 'play'
-        await notify_web_container({
-            'type': 'command',
-            'action': cmd_action,
-            'session_token': target_token,
-            'server_now': time.time()
-        })
-        msg_toast = "⏸ Paused" if new_status == 'paused' else "▶️ Playing"
-        await query.answer(msg_toast)
-        await show_queue_in_place(query, user.id, target_token)
+        await run_hub_command(query, user.id, data.removeprefix("q_toggle_"), 'toggle',
+                              None, "Only the Hub owner can pause or play.")
 
     elif data.startswith("leave_"):
         target_token = data.replace("leave_", "")

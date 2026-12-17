@@ -40,7 +40,7 @@ class MessageAnnouncer:
 
         if token:
             import json
-            self.announce(f"data: {json.dumps({'type': 'device_count', 'session_token': token, 'count': count})}\n\n")
+            self.announce(f"data: {json.dumps({'type': 'device_count', 'session_token': token, 'count': count})}\n\n", token)
         return q
 
     def unlisten(self, q, token=None):
@@ -61,15 +61,18 @@ class MessageAnnouncer:
 
         if found_token:
             import json
-            self.announce(f"data: {json.dumps({'type': 'device_count', 'session_token': found_token, 'count': count})}\n\n")
+            self.announce(f"data: {json.dumps({'type': 'device_count', 'session_token': found_token, 'count': count})}\n\n", found_token)
 
-    def announce(self, msg):
+    def announce(self, msg, token=None):
         """
-        ارسال پیام (Broadcast) به تمام شنوندگان فعال.
+        ارسال پیام به شنوندگان همان هاب (بدون توکن: همه).
+        پیام توکن هاب را دارد، پس نباید به دست شنونده‌ی هاب دیگری برسد.
         """
         to_remove = []
         with self.lock:
-            for i, (q, _) in enumerate(self.listeners):
+            for i, (q, listener_token) in enumerate(self.listeners):
+                if token and listener_token != token:
+                    continue
                 try:
                     q.put_nowait(msg)
                 except Exception:

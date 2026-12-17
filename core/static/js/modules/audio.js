@@ -1,203 +1,102 @@
 // modules/audio.js
+// Two audio elements: one plays, the other already holds the next song.
 
-export const engines = {
-    active: new Audio(),
-    buffer: new Audio()
-};
+// A tenth of a second of silence (8-bit WAV), used to ask the browser for permission to play
+function silence() {
+    const samples = 800;
+    const view = new DataView(new ArrayBuffer(44 + samples));
+    const text = (at, value) => [...value].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+    text(0, 'RIFF'); view.setUint32(4, 36 + samples, true); text(8, 'WAVEfmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true); view.setUint32(28, 8000, true);
+    view.setUint16(32, 1, true); view.setUint16(34, 8, true);
+    text(36, 'data'); view.setUint32(40, samples, true);
+    for (let i = 0; i < samples; i++) view.setUint8(44 + i, 128);
+    return URL.createObjectURL(new Blob([view], { type: 'audio/wav' }));
+}
 
-// تنظیمات اولیه موتورهای صوتی
-[engines.active, engines.buffer].forEach(audio => {
-    audio.preload = "auto";
-    audio.autoplay = false;
+export const slots = [0, 1].map(() => {
+    const el = new Audio();
+    el.preload = 'auto';
+    return { el, key: null, gain: null, retryAt: 0, failures: 0 };
 });
 
-// ==========================================
-// 🎛 WEB AUDIO API & CROSSFADE CONTROLLER
-// ==========================================
+let context = null;
+let volume = 1;
+let latency = 0;
 
-let audioCtx = null;
-let isWebAudioInitialized = false;
-
-function initEngineGain(audio) {
-    if (audio._gainNode) return audio._gainNode;
-    if (!audioCtx) return null;
-    try {
-        const source = audioCtx.createMediaElementSource(audio);
-        const gain = audioCtx.createGain();
-        gain.gain.value = 1.0;
-        source.connect(gain);
-        gain.connect(audioCtx.destination);
-        audio._gainNode = gain;
-        return gain;
-    } catch (e) {
-        console.warn("[Web Audio API] Node creation fallback:", e);
-        return null;
+function connectContext() {
+    if (navigator.audioSession) {
+        try { navigator.audioSession.type = 'playback'; } catch (e) {}  // plays with the iOS mute switch on
     }
-}
-
-export function configureAudioSession() {
-    if (typeof navigator !== 'undefined' && 'audioSession' in navigator) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!context && AudioContextClass) {
         try {
-            navigator.audioSession.type = 'playback';
-            console.log("🔊 [AudioSession API] Configured to 'playback' (bypasses iOS mute switch).");
-        } catch (e) {
-            console.warn("[AudioSession API] Error setting playback mode:", e);
-        }
-    }
-}
-
-export function primeAudioEngines() {
-    configureAudioSession();
-    const ctx = getAudioContext();
-    if (ctx) {
-        if (ctx.state === 'suspended') {
-            ctx.resume().catch(() => {});
-        }
-        try {
-            // ایجاد یک بافر یک نمونه‌ای بدون صدا برای باز کردن قفل سخت‌افزار در iOS Safari
-            const silentBuf = ctx.createBuffer(1, 1, 22050);
-            const src = ctx.createBufferSource();
-            src.buffer = silentBuf;
-            src.connect(ctx.destination);
-            src.start(0);
-        } catch (e) {
-            console.warn("Silent buffer priming error:", e);
-        }
-    }
-    [engines.active, engines.buffer].forEach(audio => {
-        try {
-            audio.load();
-        } catch (e) {}
-    });
-}
-
-export function getAudioContext() {
-    if (!audioCtx && typeof window !== 'undefined') {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (AudioContextClass) {
-            try {
-                audioCtx = new AudioContextClass();
-                initEngineGain(engines.active);
-                initEngineGain(engines.buffer);
-                isWebAudioInitialized = true;
-                console.log("🎛 [Web Audio API] Studio GainNodes Connected Successfully.");
-            } catch (e) {
-                console.warn("[Web Audio API] Fallback to HTML5 audio:", e);
+            context = new AudioContextClass();
+            for (const slot of slots) {
+                const gain = context.createGain();  // iOS ignores el.volume, so volume needs a gain node
+                context.createMediaElementSource(slot.el).connect(gain).connect(context.destination);
+                slot.gain = gain;
             }
-        }
-    }
-    configureAudioSession();
-    if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-    }
-    if (audioCtx && isWebAudioInitialized) {
-        if (!engines.active._gainNode) initEngineGain(engines.active);
-        if (!engines.buffer._gainNode) initEngineGain(engines.buffer);
-    }
-    return audioCtx;
-}
-
-/**
- * جابجایی نرم بین دو قطعه با تکنیک استودیویی Crossfading
- * @param {number} duration - مدت زمان محو شدن به ثانیه (پیش‌فرض ۰.۳۵ ثانیه)
- */
-export async function crossfadeEngines(duration = 0.35) {
-    const ctx = getAudioContext();
-    const oldEngine = engines.active;
-    const newEngine = engines.buffer;
-
-    const oldGain = oldEngine._gainNode;
-    const newGain = newEngine._gainNode;
-
-    // شروع فوری پخش قطعه جدید
-    const playPromise = newEngine.play();
-    if (playPromise !== undefined) {
-        playPromise.catch(e => console.warn("[Crossfade] Buffer play blocked:", e));
-    }
-
-    if (ctx && isWebAudioInitialized && oldGain && newGain) {
-        try {
-            const now = ctx.currentTime;
-            
-            // محو کردن نرم صدای قطعه فعلی
-            oldGain.gain.cancelScheduledValues(now);
-            oldGain.gain.setValueAtTime(oldGain.gain.value, now);
-            oldGain.gain.linearRampToValueAtTime(0.001, now + duration);
-
-            // افزایش نرم صدای قطعه جدید
-            newGain.gain.cancelScheduledValues(now);
-            newGain.gain.setValueAtTime(0.001, now);
-            newGain.gain.linearRampToValueAtTime(1.0, now + duration);
-
-            await new Promise(r => setTimeout(r, duration * 1000));
-            
-            // بازنشانی سطح ولوم
-            oldGain.gain.setValueAtTime(1.0, ctx.currentTime);
-            newGain.gain.setValueAtTime(1.0, ctx.currentTime);
         } catch (e) {
-            console.warn("[Crossfade] WebAudio ramp error:", e);
-            await new Promise(r => setTimeout(r, duration * 1000));
-        }
-    } else {
-        // فالبک مبتنی بر تایمر بدون وب‌آدیو
-        await new Promise(r => setTimeout(r, duration * 1000));
-    }
-
-    swapEngines();
-}
-
-/**
- * جایجایی فیزیکی موتورها و خلع سلاح لیسنرهای موتور بازنشسته
- */
-export function swapEngines() {
-    engines.active.ontimeupdate = null;
-    engines.active.onended = null;
-    engines.active.onerror = null;
-    engines.active.onplay = null;
-    engines.active.onpause = null;
-
-    try {
-        engines.active.pause();
-        engines.active.currentTime = 0;
-    } catch (e) {}
-    
-    // جابجایی رفرنس‌ها
-    const temp = engines.active;
-    engines.active = engines.buffer;
-    engines.buffer = temp;
-    
-    // پاکسازی امن بافر قبلی
-    engines.buffer.removeAttribute('src');
-    try {
-        engines.buffer.load();
-    } catch (e) {}
-}
-
-/**
- * سنجش سلامت بافر استریم در حافظه رم مرورگر
- * @param {HTMLAudioElement} audio 
- * @returns {number} ثانیه‌های بافر شده جلوتر از زمان فعلی
- */
-export function getBufferedAhead(audio) {
-    if (!audio || !audio.buffered || audio.buffered.length === 0) return 0;
-    const cur = audio.currentTime;
-    for (let i = 0; i < audio.buffered.length; i++) {
-        if (audio.buffered.start(i) <= cur && cur <= audio.buffered.end(i)) {
-            return audio.buffered.end(i) - cur;
+            console.warn('[Audio] Web Audio unavailable:', e);
         }
     }
-    return 0;
+    resumeContext();
+    setVolume(volume);
 }
 
-/**
- * تنظیم لیسنرهای صوتی روی موتور فعال
- */
-export function setupAudioListeners(onTimeUpdate, onEnded, onError, onPlayState) {
-    engines.active.oncreate = null; 
-    engines.active.ontimeupdate = onTimeUpdate;
-    engines.active.onended = onEnded;
-    engines.active.onerror = onError;
-    
-    engines.active.onplay = () => onPlayState(true);
-    engines.active.onpause = () => onPlayState(false);
+export function resumeContext() {
+    if (context && context.state !== 'running') context.resume().catch(() => {});
+}
+
+// Call inside a tap: browsers then let both elements play later without one.
+// Resolves to false if the browser refuses sound without a tap.
+export async function unlockAudio() {
+    const source = silence();
+    const attempts = slots.filter(s => !s.key).map(({ el }) => {
+        el.src = source;
+        return el.play();
+    });
+    try {
+        await Promise.all(attempts);
+    } catch (e) {
+        if (e.name === 'NotAllowedError') return false;
+    }
+    connectContext();
+    return true;
+}
+
+export function setVolume(value) {
+    volume = value;
+    for (const slot of slots) {
+        if (slot.gain) slot.gain.gain.value = value;
+        else slot.el.volume = value;
+    }
+}
+
+// Seconds between the browser playing a sample and the speaker producing it (e.g. Bluetooth)
+export function outputLatency() {
+    if (!context || context.state !== 'running') return 0;
+    const reported = Math.min(0.5, context.outputLatency || context.baseLatency || 0);
+    latency = latency ? latency * 0.9 + reported * 0.1 : reported;
+    return latency;
+}
+
+export function loadSlot(slot, trackId) {
+    if (slot.key === trackId || Date.now() < slot.retryAt) return;
+    slot.key = trackId;
+    slot.el.playbackRate = 1;
+    slot.el.src = `/stream/${trackId}`;
+    slot.el.load();
+}
+
+for (const slot of slots) {
+    slot.el.addEventListener('error', () => {
+        if (!slot.key) return;
+        slot.failures++;
+        slot.retryAt = Date.now() + Math.min(10000, 1000 * 2 ** slot.failures);
+        slot.key = null;
+    });
+    slot.el.addEventListener('playing', () => { slot.failures = 0; });
 }

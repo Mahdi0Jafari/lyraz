@@ -28,6 +28,8 @@ def connect_landing(token):
     """
     db = get_db()
     session = db.execute("SELECT * FROM sessions WHERE token = ?", (token,)).fetchone()
+    if not session:
+        return render_template('hub_not_found.html', token=token), 404
     
     telegram_link = f"https://t.me/{Config.BOT_USERNAME}?start=session_{token}"
     web_live_link = f"/live/{token}"
@@ -118,7 +120,7 @@ def check_session_status(token):
                 'id': sess['admin_id'] or 1,
                 'name': admin_name,
                 'telegram_id': sess['telegram_id'] or 0,
-                'device_display_name': sess['device_name'] or f"{admin_name}'s Hub"
+                'device_display_name': sess['device_name'] or f"Hub-{token[:4]}"
             }
         })
         

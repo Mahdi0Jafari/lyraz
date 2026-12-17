@@ -1,162 +1,204 @@
 /**
- * Lyraz Player - Main Controller (Live Hubs V4.4)
- * Features: True PTP Sync (Auto-Correction), Idempotent Execution, Dual Engine
+ * Lyraz player.
+ * In a Hub with an owner this page only follows: the owner controls it from Telegram (see follower.js).
+ * In a public artist Hub every visitor controls their own player (see solo.js).
  */
-import { state, CONFIG } from './modules/state.js?v=4.8';
-import { 
-    engines, swapEngines, setupAudioListeners, 
-    crossfadeEngines, getBufferedAhead, getAudioContext,
-    primeAudioEngines, configureAudioSession
-} from './modules/audio.js?v=4.8';
-import * as UI from './modules/ui.js?v=4.8';
-import * as Network from './modules/network.js?v=4.8';
+import { state } from './modules/state.js?v=5.0';
+import { syncClock, resetClock } from './modules/clock.js?v=5.0';
+import { unlockAudio, setVolume } from './modules/audio.js?v=5.0';
+import { createFollower } from './modules/follower.js?v=5.0';
+import { createSolo } from './modules/solo.js?v=5.0';
+import * as UI from './modules/ui.js?v=5.0';
+import * as Network from './modules/network.js?v=5.0';
 
-let lastReportedSecond = -1;
-let lastReportTimestamp = 0;
-// History of executed actions to prevent duplicate execution (Idempotency)
-const executedActions = new Set(); 
+const STATE_POLL = 20000;
 
-// Critical variables for network delay compensation
-let pendingSyncCommand = null;
-let hasUserJoined = false;
+let mode = null;       // 'hub' | 'solo'
+let follower = null;
+let solo = null;
+let tracks = [];
+let queueKey = null;
+let activeItemId = null;
+let preparedId = null;
+let readyAskedAt = 0;
+
+// Kept on this device only
+const remember = (key, value) => { try { localStorage.setItem(key, value); } catch (e) {} };
+const recall = (key, fallback) => {
+    try {
+        const value = localStorage.getItem(key);
+        return value === null || isNaN(value) ? fallback : Number(value);
+    } catch (e) { return fallback; }
+};
+let myVolume = recall('Lyraz_volume', 100);
+let myDelay = recall('Lyraz_sound_delay', 0);
+let muted = false;
+let hubVolume = 100;
 
 // ==========================================
-// 🚀 INITIALIZATION (V4: State-Driven)
+// Start
 // ==========================================
 
-document.addEventListener('DOMContentLoaded', async () => {
-    console.log("🚀 Lyraz Live Hub Initializing...");
-    
-    setupAudioListeners(
-        onTimeUpdate,
-        onTrackEnded,
-        onAudioError,
-        (playing) => {
-            state.isPlaying = playing;
-            UI.updatePlayBtn(playing);
-            
-            // 🔥 True PTP Sync: calibrate time immediately upon playback start
-            if (playing && pendingSyncCommand) {
-                applyPreciseSync(pendingSyncCommand);
-                pendingSyncCommand = null;
-            }
-            
-            // Only report when system is not currently in auto-sync
-            if (!state.isSyncing) reportStatus(true); 
-        }
-    );
+document.addEventListener('DOMContentLoaded', () => {
+    setupControls();
 
-    setupUIControls();
-    setupNetworkRecovery();
-    setupMediaSession();
-    UI.updateControlButtons();
+    const callbacks = {
+        onLogin: async (admin) => {
+            window.HUB_NAME = admin.device_display_name;
+            UI.unlockInterface(admin);
+            await openHub();
+            // Just connected from a phone: start without another tap if this browser allows sound
+            if (await unlockAudio()) join();
+            else showJoinModal();
+        },
+        onActive: async (admin) => {
+            window.HUB_NAME = admin.device_display_name;
+            UI.unlockInterface(admin);
+            await openHub();
+            showJoinModal();
+        },
+        onQRReady: UI.showLoginQR
+    };
 
-    if (state.sessionToken) {
-        if (state.hubStatus === 'active' || window.location.pathname.startsWith('/live/')) {
-            await recoverHubState();
-        } else {
-            Network.validateSession({ onLogin: unlockPlayer, onQRReady: UI.showLoginQR });
-        }
+    if (state.sessionToken && state.hubStatus === 'active') {
+        callbacks.onActive({ device_display_name: window.HUB_NAME });
+    } else if (state.sessionToken) {
+        Network.validateSession(callbacks);
     } else {
-        Network.initAuth({ onLogin: unlockPlayer, onQRReady: UI.showLoginQR });
+        Network.initAuth(callbacks);
     }
+
+    window.addEventListener('online', () => (mode ? refresh() : window.location.reload()));
+    document.addEventListener('visibilitychange', async () => {
+        if (document.visibilityState !== 'visible' || !mode) return;
+        keepScreenOn();
+        await resetClock();
+        refresh();
+    });
 });
 
-async function recoverHubState() {
-    console.log("🔄 Recovering Live Hub State...");
-    UI.unlockInterface({ name: window.HUB_NAME || 'Live Hub', device_display_name: 'Live Sync' }); 
-    
-    const liveState = await Network.fetchHubState();
-    await syncTracks(false);
-    
-    Network.initControlSSE({
-        onQueueUpdate: () => syncTracks(),
-        onCommand: processRemoteCommand,
-        onStatusUpdate: handleLiveStatusUpdate
-    });
+async function openHub() {
+    state.hubStatus = 'active';
+    const [first] = await Promise.all([Network.fetchHubState(), syncClock()]);
+    mode = first?.mode || 'hub';
+    UI.setMode(mode);
+    applyVolume();
 
-    // Client nodes joining a hub session
-    // (Master host player is the source of truth, not a listener)
+    if (mode === 'solo') openSolo();
+    else openFollower(first);
+    await loadQueue();
 
-    if (liveState && liveState.status === 'active' && liveState.file_unique_id) {
-        const idx = state.tracks.findIndex(t => t.file_unique_id === liveState.file_unique_id);
-        const track = idx !== -1 ? state.tracks[idx] : null;
-
-        if (idx !== -1) {
-            state.currentIndex = idx;
-            if (track) UI.updatePlayerInfo(track);
-        }
-
-        // Show Join Live Hub gateway modal on every device / screen visiting /live/<token>
-        if (!hasUserJoined) {
-            showJoinModal(track, liveState);
-            return;
-        }
-
-        if (idx !== -1) {
-            console.log(`⏱ Syncing to track index ${idx} at second ${liveState.seek_position}`);
-            state.isSyncing = true; 
-            
-            // Simulate sync command for recovery
-            pendingSyncCommand = {
-                base_seek: liveState.seek_position,
-                server_now: liveState.server_time
-            };
-            
-            loadTrack(idx, liveState.is_playing, liveState.seek_position);
-            setTimeout(() => { state.isSyncing = false; }, 1000);
-        }
-    } else {
-        if (state.tracks.length > 0) {
-            loadTrack(0, false);
-            UI.updatePlayerInfo(state.tracks[0]);
-        }
-        if (!hasUserJoined) {
-            showJoinModal(state.tracks[0] || null, liveState);
-        }
+    Network.connectEvents({ onState: applyState, onQueue: loadQueue, onConnect: refresh });
+    if (mode === 'hub') {
+        setInterval(refreshState, STATE_POLL);
+        setInterval(() => syncClock(3), 60000);
     }
 }
 
-function unlockPlayer(admin) {
-    UI.unlockInterface(admin);
-    syncTracks(false); 
-    Network.initControlSSE({
-        onQueueUpdate: () => syncTracks(),
-        onCommand: processRemoteCommand,
-        onStatusUpdate: handleLiveStatusUpdate
+function refresh() {
+    loadQueue();
+    refreshState();
+}
+
+async function refreshState() {
+    if (mode === 'hub') applyState(await Network.fetchHubState());
+}
+
+async function loadQueue() {
+    const list = await Network.fetchQueue();
+    if (!list) return;
+    tracks = list;
+    if (solo) solo.setTracks(tracks);
+    UI.renderPlaylist(tracks, solo ? solo.select : null, activeIndex());
+    if (follower) wakeHub();
+}
+
+const activeIndex = () => (solo ? solo.index : tracks.findIndex(t => t.item_id === activeItemId));
+
+// ==========================================
+// Hub: follow the server
+// ==========================================
+
+function openFollower(first) {
+    follower = createFollower({
+        onSong(item) {
+            activeItemId = item?.item_id ?? null;
+            if (item) showSong(item);
+            else UI.clearPlayerInfo(follower?.state?.waiting);
+            UI.updateActiveItem(activeIndex());
+        },
+        onTick(current, position) {
+            if (current.item) showPosition(position, current.item.duration);
+            UI.showListening({
+                status: current.status, host: current.host, waiting: current.waiting,
+                joined: follower.joined, pausedHere: follower.pausedHere
+            });
+            setPlaybackState(current.status === 'playing' && follower.joined && !follower.pausedHere);
+        },
+        onBlocked: showJoinModal,
+        // Spread out, so all players of a Hub don't ask at the same instant
+        onSongEnd: () => setTimeout(refreshState, 700 + Math.random() * 1500),
+        onLength: (item, seconds) => Network.reportLength(item.item_id, seconds),
+        canPreload: Network.isNetworkFavorableForPreload
     });
+    follower.setExtraDelay(myDelay / 1000);
+    window.follower = follower;
+    if (first) applyState(first);
 }
 
-// ==========================================
-// 🎵 PLAYBACK LOGIC & SMART BUFFERING
-// ==========================================
+function applyState(next) {
+    if (!next || !follower) return;
+    if (follower.state && next.version < follower.state.version) return;
+    hubVolume = next.volume;
+    applyVolume();
+    follower.apply(next);
+    if (!next.item && activeItemId === null) UI.clearPlayerInfo(next.waiting);
+    if (!follower.joined) fillJoinModal();
 
-async function syncTracks(autoStart = false) {
-    const prevCount = state.tracks.length;
-    const newTracks = await Network.fetchQueue();
-    state.tracks = newTracks || [];
-    
-    UI.renderPlaylist(state.tracks, loadTrack);
-    
-    if (state.tracks.length > 0) {
-        // 🔥 If queue was previously empty, start playing the first added track!
-        if ((prevCount === 0 || autoStart) && !state.isPlaying) {
-            loadTrack(0, true);
-        }
-        if (state.isPlaying) preloadNextTrack();
+    const key = [next.count, next.item?.item_id].join('|');
+    if (queueKey !== null && key !== queueKey) loadQueue();
+    queueKey = key;
+    if (next.next && next.next.item_id !== preparedId) {
+        preparedId = next.next.item_id;
+        Network.preloadAssets(next.next.file_unique_id);
     }
+    wakeHub();
 }
 
-async function loadTrack(index, autoPlay = true, startPos = 0) {
-    if (!state.tracks[index]) return;
-    
-    const isSameTrack = state.currentIndex === index && engines.active.src.includes(state.tracks[index].file_unique_id);
-    state.currentIndex = index;
-    const track = state.tracks[index];
-    
+// Songs are waiting and this device can play them: ask the server to begin
+function wakeHub() {
+    const current = follower.state;
+    if (!follower.joined || follower.pausedHere || !current || current.status !== 'stop') return;
+    if (!current.item && !current.waiting) return;
+    if (Date.now() - readyAskedAt < 3000) return;
+    readyAskedAt = Date.now();
+    Network.reportReady().then(applyState);
+}
+
+// ==========================================
+// Solo: local controls
+// ==========================================
+
+function openSolo() {
+    solo = createSolo({
+        onSong(track, i) { showSong(track); UI.updateActiveItem(i); },
+        onTick: showPosition,
+        onPlaying(playing) { UI.updatePlayBtn(playing); setPlaybackState(playing); },
+        onBlocked: showJoinModal,
+        onModes: UI.updateControlButtons
+    });
+    UI.updateControlButtons(false, 'all');
+    window.seekToTime = solo.seek;  // lyric lines become clickable
+}
+
+// ==========================================
+// Shared display
+// ==========================================
+
+function showSong(track) {
     UI.updatePlayerInfo(track);
-    UI.updateActiveItem(index);
-    
+    window.currentSongLength = track.duration;
+    window.fetchLyrics?.(track.file_unique_id);
     if ('mediaSession' in navigator) {
         navigator.mediaSession.metadata = new MediaMetadata({
             title: track.title,
@@ -164,615 +206,156 @@ async function loadTrack(index, autoPlay = true, startPos = 0) {
             artwork: [{ src: `/cover/${track.file_unique_id}`, sizes: '512x512', type: 'image/jpeg' }]
         });
     }
-    
-    if(window.fetchLyrics) window.fetchLyrics(track.file_unique_id);
-
-    if (!isSameTrack) {
-        if (engines.buffer.src.includes(track.file_unique_id) && engines.buffer.readyState >= 2) {
-            await crossfadeEngines(0.35);
-            setupAudioListeners(onTimeUpdate, onTrackEnded, onAudioError, (p) => { 
-                state.isPlaying = p; 
-                UI.updatePlayBtn(p);
-                
-                if (p && pendingSyncCommand) {
-                    applyPreciseSync(pendingSyncCommand);
-                    pendingSyncCommand = null;
-                }
-                if(!state.isSyncing) reportStatus(true);
-            });
-        } else {
-            engines.active.src = `/stream/${track.file_unique_id}`;
-            engines.active.load();
-        }
-    }
-
-    if (startPos > 0) {
-        if (engines.active.readyState >= 1) {
-            engines.active.currentTime = startPos;
-        } else {
-            const onLoadedMeta = () => {
-                engines.active.currentTime = startPos;
-                engines.active.removeEventListener('loadedmetadata', onLoadedMeta);
-            };
-            engines.active.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
-        }
-    }
-
-    if (autoPlay && (!engines.active.src.includes(track.file_unique_id) || engines.active.paused)) {
-        const playPromise = engines.active.play();
-        if (playPromise !== undefined) {
-            playPromise.then(() => {
-                state.isPlaying = true;
-                UI.updatePlayBtn(true);
-                preloadNextTrack();
-                requestWakeLock();
-                if(!state.isSyncing) reportStatus(true); 
-            }).catch(e => {
-                console.warn("Auto-play prevented by browser:", e);
-                if (!hasUserJoined) {
-                    showJoinModal(track, { is_playing: true });
-                }
-            });
-        }
-    } else if (state.isPlaying) {
-        preloadNextTrack();
-        if(!state.isSyncing) reportStatus(true);
-    }
 }
 
-function preloadNextTrack() {
-    const nextIdx = getNextIndex();
-    
-    if (nextIdx !== -1 && state.tracks[nextIdx]) {
-        const nextTrack = state.tracks[nextIdx];
-        const nextUrl = `/stream/${nextTrack.file_unique_id}`;
-        const shouldPreloadAudio = Network.preloadAssets(nextTrack.file_unique_id);
-        
-        if (!shouldPreloadAudio) return;
-        if (!engines.buffer.src.includes(nextUrl)) {
-            engines.buffer.src = nextUrl;
-            engines.buffer.load(); 
-        }
-    }
+function showPosition(position, duration) {
+    UI.updateProgress(position, duration);
+    window.syncLyrics?.(position);
 }
 
-function getNextIndex() {
-    if (state.tracks.length === 0) return 0;
-    if (state.repeatMode === 'one') return state.currentIndex;
-
-    if (state.shuffle) {
-        let next;
-        do { next = Math.floor(Math.random() * state.tracks.length); } 
-        while (next === state.currentIndex && state.tracks.length > 1);
-        return next;
-    }
-
-    let next = state.currentIndex + 1;
-    return next >= state.tracks.length ? (state.repeatMode === 'off' ? -1 : 0) : next;
-}
-
-function nextTrack() {
-    if (state.tracks[state.currentIndex]) {
-        Network.markAsPlayed(state.tracks[state.currentIndex].file_unique_id);
-    }
-    const nextIdx = getNextIndex();
-    if (nextIdx === -1) {
-        state.isPlaying = false;
-        UI.updatePlayBtn(false);
-        engines.active.pause();
-        reportStatus(true);
-        return;
-    }
-    loadTrack(nextIdx);
-}
-
-// ==========================================
-// 🎮 CONTROLS, COMMANDS & NTP SYNC
-// ==========================================
-
-// ==========================================
-// 🛡️ ACCURATE PLAYBACK STATE CONTROLLERS
-// ==========================================
-function handleRemotePause() {
-    state.isPlaying = false;
-    UI.updatePlayBtn(false);
-    if (driftTimer) clearTimeout(driftTimer);
-    try { engines.active.playbackRate = 1.0; } catch(e) {}
-    
-    // Stop audio immediately
-    engines.active.pause();
-    engines.buffer.pause();
-    
-    // Ensure gain and volume are normalized
-    if (engines.active._gainNode) {
-        engines.active._gainNode.gain.value = 1.0;
-    }
-    engines.active.volume = 1.0;
-
-    if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'paused';
-    }
-
-    pendingSyncCommand = null;
-    reportStatus(true);
-}
-
-function handleRemoteResume() {
-    state.isPlaying = true;
-    UI.updatePlayBtn(true);
-    requestWakeLock();
-
-    if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'playing';
-    }
-
-    // Ensure gain and volume are 1.0
-    if (engines.active._gainNode) {
-        engines.active._gainNode.gain.value = 1.0;
-    }
-    engines.active.volume = 1.0;
-
-    const ctx = getAudioContext();
-    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-    
-    engines.active.play().then(() => {
-        if (pendingSyncCommand) {
-            applyPreciseSync(pendingSyncCommand);
-            pendingSyncCommand = null;
-        }
-        reportStatus(true);
-    }).catch(e => {
-        console.warn("Play blocked:", e);
-        if (!hasUserJoined) {
-            showJoinModal(state.tracks[state.currentIndex], { is_playing: true });
-        }
-    });
-}
-
-function togglePlay() {
-    if (state.tracks.length === 0) return;
-    if (state.isPlaying) {
-        handleRemotePause();
-    } else {
-        handleRemoteResume();
-    }
-}
-
-function seekToTime(seconds) {
-    if (isFinite(seconds) && engines.active.duration) {
-        state.isSyncing = true;
-        engines.active.currentTime = seconds;
-        
-        const onLocalSeeked = () => {
-            engines.active.removeEventListener('seeked', onLocalSeeked);
-            setTimeout(() => {
-                state.isSyncing = false;
-                reportStatus(true);
-            }, 120);
-        };
-        engines.active.addEventListener('seeked', onLocalSeeked, { once: true });
-    }
-}
-
-function processRemoteCommand(cmd) {
-    // Prevent duplicate action execution (Idempotency)
-    if (cmd.action_id) {
-        if (executedActions.has(cmd.action_id)) return;
-        executedActions.add(cmd.action_id);
-        if (executedActions.size > 50) {
-            const firstItem = executedActions.values().next().value;
-            executedActions.delete(firstItem);
-        }
-    }
-
-    // Temporary sync state storage for post-playback latency compensation
-    // Only queue sync compensation for explicit time seek, never for simple resume
-    if (cmd.action === 'seek') {
-        pendingSyncCommand = cmd;
-    }
-
-    executeCommand(cmd);
-}
-
-function executeCommand(cmd) {
-    state.isSyncing = true; // Block status reporting until sync complete
-    
-    switch(cmd.action) {
-        case 'play': 
-            handleRemoteResume();
-            break;
-        case 'pause': 
-            handleRemotePause();
-            break;
-        case 'toggle': 
-            if (state.isPlaying) {
-                handleRemotePause();
-            } else {
-                handleRemoteResume();
-            }
-            break;
-        case 'next': 
-            nextTrack(); 
-            break;
-        case 'prev': 
-            loadTrack((state.currentIndex - 1 + state.tracks.length) % state.tracks.length); 
-            break;
-        case 'seek': 
-            const targetSec = Number(cmd.payload);
-            if (isFinite(targetSec)) {
-                state.isSyncing = true;
-                engines.active.currentTime = targetSec;
-                
-                const onRemoteSeeked = () => {
-                    engines.active.removeEventListener('seeked', onRemoteSeeked);
-                    setTimeout(() => {
-                        state.isSyncing = false;
-                    }, 120);
-                };
-                engines.active.addEventListener('seeked', onRemoteSeeked, { once: true });
-            }
-            break;
-        case 'volume': 
-            engines.active.volume = cmd.payload / 100; 
-            break;
-        case 'jump': 
-            const idx = state.tracks.findIndex(t => t.file_unique_id === cmd.payload);
-            if(idx !== -1) loadTrack(idx);
-            break;
-        case 'remove':
-            syncTracks(false);
-            break;
-    }
-    
-    setTimeout(() => { state.isSyncing = false; }, 500);
-}
-
-// 🔥 Studio Precision Sync (True NTP + Sub-pitch Drift Correction)
-let driftTimer = null;
-
-function applyPreciseSync(cmdData) {
-    if (!cmdData || !cmdData.server_now || cmdData.base_seek === undefined) return;
-    
-    const localNow = Date.now() / 1000;
-    // Calculate elapsed time from command issuance using NTP-calibrated clock
-    const timePassedSinceCommand = localNow - cmdData.server_now + (state.serverTimeOffset || 0);
-    
-    if (timePassedSinceCommand >= 0 && timePassedSinceCommand < 15) {
-        const idealTime = cmdData.base_seek + timePassedSinceCommand;
-        const diff = idealTime - engines.active.currentTime;
-        const absDiff = Math.abs(diff);
-
-        // 1. Minor drift (30ms - 150ms): subtle playback rate nudging (Spotify Jam style)
-        if (absDiff > 0.03 && absDiff <= 0.15) {
-            if (driftTimer) clearTimeout(driftTimer);
-            engines.active.playbackRate = diff > 0 ? 1.025 : 0.975;
-            driftTimer = setTimeout(() => {
-                try { engines.active.playbackRate = 1.0; } catch(e) {}
-            }, 1200);
-        }
-        // 2. Significant drift (> 150ms): precise time seek
-        else if (absDiff > 0.15) {
-            console.log(`⏱ [NTP PTP Sync] Realigning head: Current ${engines.active.currentTime.toFixed(2)}s -> Target ${idealTime.toFixed(2)}s`);
-            engines.active.currentTime = idealTime;
-            try { engines.active.playbackRate = 1.0; } catch(e) {}
-        }
-    }
-}
-
-// ==========================================
-// 🎯 SPEED-TO-SYNC: CONTINUOUS DRIFT CORRECTION
-// ==========================================
-
-function handleLiveStatusUpdate(data) {
-    const payload = data.payload;
-    if (!payload || payload.client_id === state.clientId) return;
-    if (!state.isPlaying || state.isSyncing || !payload.is_playing) return;
-
-    
-    const currentTrack = state.tracks[state.currentIndex];
-    if (!currentTrack || currentTrack.file_unique_id !== payload.file_unique_id) return;
-    
-    const localNow = Date.now() / 1000;
-    const serverNow = data.server_now || (localNow + (state.serverTimeOffset || 0));
-    const elapsed = Math.max(0, (localNow + (state.serverTimeOffset || 0)) - serverNow);
-    const targetHostTime = payload.current_time + elapsed;
-    
-    const drift = targetHostTime - engines.active.currentTime;
-    const absDrift = Math.abs(drift);
-    
-    // 1. Under 50ms: Imperceptible to human ear
-    if (absDrift <= 0.05) return;
-    
-    // 2. Micro-drift (50ms - 1.5s): Speed-to-Sync (seamless ±2% playback rate nudge - ZERO audio cutout)
-    if (absDrift <= 1.5) {
-        if (driftTimer) clearTimeout(driftTimer);
-        engines.active.playbackRate = drift > 0 ? 1.02 : 0.98;
-        driftTimer = setTimeout(() => {
-            try { engines.active.playbackRate = 1.0; } catch(e) {}
-        }, 1500);
-    } 
-    // 3. Significant desync (> 3.0s): Seek-to-Sync (hard realign only for huge lag)
-    else if (absDrift > 3.0 && absDrift < 30) {
-        console.log(`⏱ [Periodic Sync] Large drift realignment: ${engines.active.currentTime.toFixed(2)}s -> ${targetHostTime.toFixed(2)}s (diff: ${(drift * 1000).toFixed(0)}ms)`);
-        engines.active.currentTime = targetHostTime;
-        try { engines.active.playbackRate = 1.0; } catch(e) {}
-    }
-}
-
-// ==========================================
-// 📊 REPORTING
-// ==========================================
-
-function onTimeUpdate() {
-    UI.updateProgress(engines.active.currentTime, engines.active.duration);
-    if(window.syncLyrics) window.syncLyrics(engines.active.currentTime);
-    
-    const currentSec = Math.floor(engines.active.currentTime);
-    const now = Date.now();
-    
-    // Report status to server every 5 seconds
-    if (currentSec !== lastReportedSecond && currentSec % 5 === 0 && (now - lastReportTimestamp > 4000)) {
-        reportStatus();
-        lastReportedSecond = currentSec;
-        lastReportTimestamp = now;
-    }
-}
-
-function reportStatus(force = false) {
-    if(!state.tracks[state.currentIndex] || state.isSyncing) return;
-    
-    if (!state.isPlaying && !force) return;
-
-    const currentSec = Math.floor(engines.active.currentTime);
-    const now = Date.now();
-    
-    if (!force && currentSec === lastReportedSecond) return;
-
-    Network.reportStatus(
-        state.tracks[state.currentIndex].file_unique_id,
-        state.isPlaying,
-        engines.active.currentTime,
-        engines.active.duration
-    );
-    
-    if (!force) {
-        lastReportedSecond = currentSec;
-        lastReportTimestamp = now;
-    }
-}
-
-// ==========================================
-// 🛡️ RECOVERY
-// ==========================================
-
-function onTrackEnded() {
-    // If playback is paused, do NOT advance to next track
-    if (!state.isPlaying) return;
-
-    const dur = engines.active.duration;
-    const cur = engines.active.currentTime;
-    
-    // 🔥 True track end verification: check if track length reached before declaring ended
-    if (dur && isFinite(dur) && dur > 10 && cur < dur - 4) {
-        console.warn(`[Playback] Premature stream disconnect at ${cur.toFixed(1)}s / ${dur.toFixed(1)}s. Auto-resuming...`);
-        const resumePos = cur;
-        engines.active.load();
-        engines.active.currentTime = resumePos;
-        engines.active.play().catch(e => console.warn("Stream auto-resume blocked:", e));
-        return;
-    }
-
-    state.retryCount = 0;
-    nextTrack();
-}
-
-function onAudioError(e) {
-    if (!engines.active.src || engines.active.src === window.location.href) {
-        return;
-    }
-    console.warn("[Playback] Audio error event:", e);
-    
-    if (!state.isPlaying) return;
-
-    if (state.retryCount < CONFIG.retryLimit && navigator.onLine) {
-        state.retryCount++;
-        setTimeout(() => {
-            const t = engines.active.currentTime || 0;
-            engines.active.load();
-            if (t > 0) engines.active.currentTime = t;
-            engines.active.play().catch(err => console.warn("Recovery play blocked:", err));
-        }, 1200);
-    } else {
-        state.retryCount = 0;
-        nextTrack();
-    }
-}
-
-function setupUIControls() {
-    UI.elements.slider.addEventListener('input', (e) => {
-        state.isDragging = true;
-        const val = e.target.value;
-        UI.elements.progressFill.style.width = `${val}%`;
-        UI.elements.thumb.style.left = `${val}%`;
-    });
-    
-    UI.elements.slider.addEventListener('change', (e) => {
-        state.isDragging = false;
-        seekToTime((e.target.value / 100) * engines.active.duration);
-    });
-
-    document.addEventListener('keydown', (e) => {
-        if (e.target.tagName === 'INPUT') return;
-        if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
-        if (e.key === 'ArrowRight') seekToTime(engines.active.currentTime + 5);
-        if (e.key === 'ArrowLeft') seekToTime(engines.active.currentTime - 5);
-    });
-}
-
-function setupNetworkRecovery() {
-    window.addEventListener('online', () => {
-        recoverHubState(); 
-    });
+let shownPlaying = null;
+function setPlaybackState(playing) {
+    if (playing === shownPlaying) return;
+    shownPlaying = playing;
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+    if (playing) keepScreenOn();
 }
 
 let wakeLock = null;
-async function requestWakeLock() {
+async function keepScreenOn() {
+    if (!shownPlaying || wakeLock || !('wakeLock' in navigator)) return;
     try {
-        if ('wakeLock' in navigator && !wakeLock) {
-            wakeLock = await navigator.wakeLock.request('screen');
-            wakeLock.addEventListener('release', () => { wakeLock = null; });
-        }
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
     } catch (e) {}
 }
 
-function setupMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-    try {
-        navigator.mediaSession.setActionHandler('play', () => togglePlay());
-        navigator.mediaSession.setActionHandler('pause', () => togglePlay());
-        navigator.mediaSession.setActionHandler('previoustrack', () => {
-            loadTrack((state.currentIndex - 1 + state.tracks.length) % state.tracks.length);
-        });
-        navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
-        navigator.mediaSession.setActionHandler('seekto', (details) => {
-            if (details.seekTime !== undefined) seekToTime(details.seekTime);
-        });
-    } catch (e) {
-        console.warn("[MediaSession] Error setting handlers:", e);
-    }
-}
-
-document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-        requestWakeLock();
-        if (state.sessionToken) {
-            Network.fetchHubState().then(liveState => {
-                if (liveState && liveState.status === 'active' && liveState.file_unique_id) {
-                    const idx = state.tracks.findIndex(t => t.file_unique_id === liveState.file_unique_id);
-                    if (idx !== -1) {
-                        if (state.currentIndex !== idx) {
-                            loadTrack(idx, liveState.is_playing, liveState.seek_position);
-                        } else if (!state.isPlaying && liveState.is_playing) {
-                            loadTrack(idx, true, liveState.seek_position);
-                        } else if (state.isPlaying && !liveState.is_playing) {
-                            handleRemotePause();
-                        }
-                    }
-                }
-            }).catch(() => {});
-        }
-    }
-});
-
-function unlockAudio() {
-    const audioCtx = getAudioContext();
-    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
-    if (engines.active) {
-        engines.active.play().then(() => {
-            state.isPlaying = true;
-            UI.updatePlayBtn(true);
-            requestWakeLock();
-        }).catch(err => console.warn("Unlock attempt blocked:", err));
-    }
-}
-
-// Automatic unlock of browser soundcard on first user gesture
-const unlockOnGesture = () => {
-    const ctx = getAudioContext();
-    if (ctx && ctx.state === 'suspended') ctx.resume();
-    if (engines.active && state.isPlaying && engines.active.paused) {
-        engines.active.play().catch(() => {});
-    }
-    document.removeEventListener('pointerdown', unlockOnGesture);
-    document.removeEventListener('keydown', unlockOnGesture);
-};
-document.addEventListener('pointerdown', unlockOnGesture, { once: true });
-document.addEventListener('keydown', unlockOnGesture, { once: true });
-
 // ==========================================
-// 🎧 UNIVERSAL JOIN LIVE HUB MODAL HANDLERS
+// Controls of this device
 // ==========================================
 
-function showJoinModal(track, liveState) {
-    const modal = document.getElementById('join-hub-modal');
-    const box = document.getElementById('join-hub-box');
-    if (!modal) return;
+function applyVolume() {
+    setVolume(muted ? 0 : (myVolume / 100) * (hubVolume / 100));
+    UI.showVolume(myVolume, muted);
+}
 
-    const playState = document.getElementById('join-playing-state');
-    const idleState = document.getElementById('join-idle-state');
-    const titleEl = document.getElementById('join-track-title');
-    const artistEl = document.getElementById('join-track-artist');
-    const hubNameEl = document.getElementById('join-hub-name');
-
-    if (window.HUB_NAME && hubNameEl) {
-        hubNameEl.textContent = window.HUB_NAME;
-    }
-
-    const currentTrack = track || (state.tracks && state.tracks.length > 0 ? state.tracks[state.currentIndex || 0] : null);
-    const isPlaying = liveState && (liveState.is_playing === true || liveState.status === 'active');
-
-    if (currentTrack && isPlaying) {
-        if (titleEl) titleEl.innerText = currentTrack.title || 'Unknown Track';
-        if (artistEl) artistEl.innerText = currentTrack.performer || 'Unknown Artist';
-        playState?.classList.remove('hidden');
-        idleState?.classList.add('hidden');
-    } else if (currentTrack) {
-        if (titleEl) titleEl.innerText = currentTrack.title || 'Ready to Play';
-        if (artistEl) artistEl.innerText = currentTrack.performer || 'Lyraz Studio';
-        playState?.classList.remove('hidden');
-        idleState?.classList.add('hidden');
+async function toggleListening() {
+    if (solo) return solo.toggle();
+    if (!follower) return;
+    if (!follower.joined) return joinLiveHubNow();
+    if (follower.pausedHere) {
+        follower.backToLive();
+        wakeHub();
     } else {
-        playState?.classList.add('hidden');
-        idleState?.classList.remove('hidden');
+        follower.pauseHere();
     }
-
-    modal.classList.remove('opacity-0', 'pointer-events-none');
-    box?.classList.remove('translate-y-6', 'scale-95');
 }
 
-async function joinLiveHubNow() {
-    hasUserJoined = true;
-    primeAudioEngines();
-    dismissJoinModal();
+function changeDelay(step) {
+    myDelay = Math.max(-300, Math.min(500, step === 0 ? 0 : myDelay + step));
+    remember('Lyraz_sound_delay', myDelay);
+    follower?.setExtraDelay(myDelay / 1000);
+    document.getElementById('delay-value').textContent = `${myDelay} ms`;
+}
 
-    state.isSyncing = true;
-    const liveState = await Network.fetchHubState();
-    if (liveState && liveState.status === 'active' && liveState.file_unique_id) {
-        const idx = state.tracks.findIndex(t => t.file_unique_id === liveState.file_unique_id);
-        if (idx !== -1) {
-            pendingSyncCommand = {
-                base_seek: liveState.seek_position,
-                server_now: liveState.server_time
-            };
-            loadTrack(idx, true, liveState.seek_position);
+function setupControls() {
+    UI.showVolume(myVolume, muted);
+    document.getElementById('delay-value').textContent = `${myDelay} ms`;
+    document.getElementById('my-volume').addEventListener('input', (e) => {
+        myVolume = Number(e.target.value);
+        muted = false;
+        remember('Lyraz_volume', myVolume);
+        applyVolume();
+    });
+    document.getElementById('mute-btn').addEventListener('click', () => { muted = !muted; applyVolume(); });
+    document.getElementById('listen-btn').addEventListener('click', toggleListening);
+
+    UI.elements.slider.addEventListener('input', (e) => {
+        state.isDragging = true;
+        UI.elements.progressFill.style.width = `${e.target.value}%`;
+        UI.elements.thumb.style.left = `${e.target.value}%`;
+    });
+    UI.elements.slider.addEventListener('change', (e) => {
+        state.isDragging = false;
+        solo?.seek((e.target.value / 100) * solo.audio.duration);
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.target.closest('input, button, a')) return;
+        if (e.code === 'Space') { e.preventDefault(); toggleListening(); }
+        if (e.key === 'ArrowRight') solo?.seek(solo.audio.currentTime + 5);
+        if (e.key === 'ArrowLeft') solo?.seek(solo.audio.currentTime - 5);
+    });
+
+    if ('mediaSession' in navigator) {
+        // Headphone and lock-screen buttons act on this device only, like the ones on the page
+        const handlers = {
+            play: toggleListening, pause: toggleListening,
+            nexttrack: () => solo?.next(), previoustrack: () => solo?.prev(),
+            seekto: (d) => solo?.seek(d.seekTime)
+        };
+        for (const [action, handler] of Object.entries(handlers)) {
+            try { navigator.mediaSession.setActionHandler(action, handler); } catch (e) {}
         }
-    } else if (state.tracks.length > 0) {
-        loadTrack(state.currentIndex >= 0 ? state.currentIndex : 0, true);
     }
-    setTimeout(() => { state.isSyncing = false; }, 1000);
+}
+
+// ==========================================
+// Join dialog: browsers need one tap before they allow sound
+// ==========================================
+
+function showJoinModal() {
+    fillJoinModal();
+    document.getElementById('join-hub-modal').classList.remove('opacity-0', 'pointer-events-none');
+    document.getElementById('join-hub-box').classList.remove('translate-y-6', 'scale-95');
+}
+
+// Also called when the state changes while the dialog is open
+function fillJoinModal() {
+    const current = follower?.state;
+    const track = solo ? tracks[solo.index] : current?.item;
+
+    if (window.HUB_NAME) document.getElementById('join-hub-name').textContent = window.HUB_NAME;
+    document.getElementById('join-state-label').textContent = current?.status === 'playing' ? 'Now playing' : 'Ready to play';
+    document.getElementById('join-description').textContent = solo
+        ? 'Pick any song and listen at your own pace.'
+        : 'You will hear the same moment as everyone else here. You can pause or mute your own device any time.';
+    if (track) {
+        document.getElementById('join-track-title').innerText = track.title || 'Unknown Track';
+        document.getElementById('join-track-artist').innerText = track.performer || 'Unknown Artist';
+    }
+    document.getElementById('join-playing-state').classList.toggle('hidden', !track);
+    document.getElementById('join-idle-state').classList.toggle('hidden', !!track);
+    const waiting = current?.waiting || 0;
+    document.getElementById('join-idle-text').textContent = waiting
+        ? `${UI.songsWaiting(waiting)}. Turn on sound to start the music.`
+        : 'Turn on sound here, then send a song name or link in Telegram.';
+    document.getElementById('join-telegram').classList.toggle('hidden', waiting > 0);
 }
 
 function dismissJoinModal() {
-    hasUserJoined = true;
-    const modal = document.getElementById('join-hub-modal');
-    const box = document.getElementById('join-hub-box');
-    if (!modal) return;
-    modal.classList.add('opacity-0', 'pointer-events-none');
-    box?.classList.add('translate-y-6', 'scale-95');
+    document.getElementById('join-hub-modal')?.classList.add('opacity-0', 'pointer-events-none');
+    document.getElementById('join-hub-box')?.classList.add('translate-y-6', 'scale-95');
 }
 
-window.joinLiveHubNow = joinLiveHubNow;
-window.dismissJoinModal = dismissJoinModal;
-window.showJoinModal = showJoinModal;
-window.playPause = togglePlay;
-window.nextTrack = nextTrack;
-window.prevTrack = () => loadTrack((state.currentIndex - 1 + state.tracks.length) % state.tracks.length);
-window.toggleShuffle = () => { state.shuffle = !state.shuffle; UI.updateControlButtons(); };
-window.toggleRepeat = () => {
-    const modes = ['off', 'all', 'one'];
-    state.repeatMode = modes[(modes.indexOf(state.repeatMode) + 1) % modes.length];
-    UI.updateControlButtons();
-};
-window.seekToTime = seekToTime;
-window.unlockAudio = unlockAudio;
-window.engines = engines;
+function join() {
+    applyVolume();
+    if (solo) return solo.play();
+    follower.join();
+    wakeHub();
+}
+
+async function joinLiveHubNow() {
+    dismissJoinModal();
+    if (await unlockAudio()) join();
+    else showJoinModal();
+}
+
+Object.assign(window, {
+    joinLiveHubNow, dismissJoinModal, changeDelay,
+    playPause: toggleListening,
+    nextTrack: () => solo?.next(),
+    prevTrack: () => solo?.prev(),
+    toggleShuffle: () => solo?.toggleShuffle(),
+    toggleRepeat: () => solo?.toggleRepeat()
+});

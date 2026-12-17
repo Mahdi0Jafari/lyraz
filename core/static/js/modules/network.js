@@ -1,8 +1,9 @@
 // modules/network.js
-import { state } from './state.js?v=4.8';
+import { state } from './state.js?v=5.0';
 
 let sseConnection = null;
 let authConnection = null;
+let authPollTimer = null;
 
 // ==========================================
 // 🔐 Authentication & Session
@@ -10,6 +11,33 @@ let authConnection = null;
 
 function setupAuthSSE(callbacks) {
     if (authConnection) authConnection.close();
+    clearInterval(authPollTimer);
+
+    let done = false;
+    const finish = (admin) => {
+        if (done) return;
+        done = true;
+        authConnection.close();
+        clearInterval(authPollTimer);
+        document.removeEventListener('visibilitychange', checkNow);
+        state.hubStatus = 'active';
+        callbacks.onLogin(admin);
+    };
+
+    // The activation event is sent once. A phone that is in Telegram at that moment has this
+    // page suspended and misses it, so also ask the server on return and every few seconds.
+    const checkNow = async () => {
+        if (done || document.visibilityState !== 'visible') return;
+        try {
+            const res = await fetch(`/api/auth/check/${state.sessionToken}`, { cache: 'no-store' });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data.status === 'active') finish({ ...data.admin });
+        } catch (e) {}
+    };
+    document.addEventListener('visibilitychange', checkNow);
+    authPollTimer = setInterval(checkNow, 5000);
+
     // 🔥 اصلاح امنیتی: ارسال توکن در مسیر درخواست SSE
     authConnection = new EventSource(`/api/events/${state.sessionToken}`);
     
@@ -18,8 +46,7 @@ function setupAuthSSE(callbacks) {
             const msg = JSON.parse(e.data);
             if (msg.type === 'session_activated' && msg.session_token === state.sessionToken) {
                 console.log("[Network] Hub activated via SSE!");
-                authConnection.close();
-                callbacks.onLogin(msg.admin);
+                finish(msg.admin);
             }
         } catch (err) {}
     };
@@ -51,7 +78,8 @@ export async function initAuth(callbacks) {
             setupAuthSSE(callbacks);
         }
     } catch (err) { 
-        console.error("[Network] Hub Creation Failed", err); 
+        console.error("[Network] Hub Creation Failed, retrying", err);
+        setTimeout(() => initAuth(callbacks), 5000);
     }
 }
 
@@ -82,7 +110,7 @@ export async function validateSession(callbacks) {
 
         if (data.status === 'active') {
             console.log("[Network] Hub is Active. Proceeding to player.");
-            callbacks.onLogin(data.admin);
+            (callbacks.onActive || callbacks.onLogin)(data.admin);
         } else {
             console.log("[Network] Hub is Waiting for Admin.");
             initAuth(callbacks); 
@@ -94,96 +122,29 @@ export async function validateSession(callbacks) {
 }
 
 // ==========================================
-// 📡 Real-time Sync (SSE) & NTP Logic
+// 📡 Live events
 // ==========================================
 
-/**
- * ⚡️ Cristian's Algorithm NTP Clock Synchronization
- * پینگ سبک و چندمرحله‌ای برای سنجش دقیق تاخیر رفت‌وبرگشت (RTT) و محاسبه انحراف ساعت محلی کلاینت با سرور.
- * تاخیر متغیر اینترنت (Network Jitter) را خنثی کرده و همگام‌سازی دیوایس‌ها را به دقت استودیویی می‌رساند.
- */
-export async function calibrateClockOffset() {
-    let bestRtt = Infinity;
-    let bestOffset = state.serverTimeOffset || 0;
-
-    for (let i = 0; i < 3; i++) {
-        const t0 = performance.now();
-        try {
-            const res = await fetch('/api/sync/time', { cache: 'no-store' });
-            if (!res.ok) continue;
-            const data = await res.json();
-            const t1 = performance.now();
-            const localAfter = Date.now() / 1000;
-            
-            const rttSec = (t1 - t0) / 1000;
-            const serverTime = data.server_time;
-            
-            // بر اساس الگوریتم کریستین: زمان سرور در لحظه رسیدن پاسخ = serverTime + (rtt / 2)
-            const estimatedOffset = serverTime + (rttSec / 2) - localAfter;
-            
-            if (rttSec < bestRtt) {
-                bestRtt = rttSec;
-                bestOffset = estimatedOffset;
-            }
-        } catch (e) {}
-    }
-
-    if (bestRtt !== Infinity) {
-        state.serverTimeOffset = bestOffset;
-        state.networkRtt = bestRtt;
-        console.log(`⏱ [NTP Cristian] Clock Synced! Best RTT: ${(bestRtt * 1000).toFixed(1)}ms | Offset: ${(bestOffset * 1000).toFixed(1)}ms`);
-    }
-}
-
-let ntpPeriodicTimer = null;
-
-export function initControlSSE(callbacks) {
+export function connectEvents({ onState, onQueue, onConnect }) {
     if (sseConnection) sseConnection.close();
-    if (ntpPeriodicTimer) clearInterval(ntpPeriodicTimer);
-    
-    // کالیبراسیون فوری ساعت در بدو اتصال و تکرار هر ۲ دقیقه برای جبران انحراف ساعت سخت‌افزار
-    calibrateClockOffset();
-    ntpPeriodicTimer = setInterval(calibrateClockOffset, 120000);
+    const source = new EventSource(`/api/events/${state.sessionToken}`);
+    sseConnection = source;
 
-    // ارسال توکن در مسیر درخواست SSE
-    sseConnection = new EventSource(`/api/events/${state.sessionToken}`);
-    
-    sseConnection.onmessage = (e) => {
-        try {
-            const data = JSON.parse(e.data);
-            if (data.session_token && data.session_token !== state.sessionToken) return;
-            
-            // تفکیک سیگنال ترک جدید از فرمان‌ها
-            if (data.type === 'new_track') {
-                callbacks.onQueueUpdate();
-            }
-            else if (data.file_unique_id && !data.action) {
-                 callbacks.onQueueUpdate();
-            }
-            
-            // دریافت تعداد دستگاه‌های آنلاین متصل
-            if (data.type === 'device_count' && data.count !== undefined) {
-                const devBadge = document.getElementById('device-count-val');
-                if (devBadge) devBadge.innerText = data.count;
-            }
-
-            // دریافت فرمان کنترل
-            if (data.type === 'command') {
-                callbacks.onCommand(data);
-            }
-
-            // دریافت آپدیت وضعیت زنده هاب (Continuous Status & Drift Sync)
-            if (data.type === 'status_update' && callbacks.onStatusUpdate) {
-                callbacks.onStatusUpdate(data);
-            }
-            
-        } catch (err) {}
+    source.onopen = onConnect;  // anything sent while we were away was missed
+    source.onmessage = (e) => {
+        let event;
+        try { event = JSON.parse(e.data); } catch (err) { return; }
+        if (event.session_token !== state.sessionToken) return;
+        if (event.type === 'state') onState(event);
+        else if (event.type === 'new_track') onQueue();
+        else if (event.type === 'device_count') {
+            const badge = document.getElementById('device-count-val');
+            if (badge) badge.innerText = event.count;
+        }
     };
-
-    sseConnection.onerror = () => {
-        console.warn("SSE Connection lost. Reconnecting...");
-        sseConnection.close();
-        setTimeout(() => initControlSSE(callbacks), 3000);
+    source.onerror = () => {
+        source.close();
+        setTimeout(() => { if (sseConnection === source) connectEvents({ onState, onQueue, onConnect }); }, 3000);
     };
 }
 
@@ -191,52 +152,41 @@ export function initControlSSE(callbacks) {
 // 📦 API Operations
 // ==========================================
 
+// null = request failed, so the caller keeps what it has
 export async function fetchQueue() {
     try {
         const res = await fetch(`/api/control/queue/${state.sessionToken}`);
         const data = await res.json();
-        return Array.isArray(data) ? data : [];
-    } catch (e) { 
-        return []; 
-    }
-}
-
-export async function fetchHubState() {
-    if (!state.sessionToken) return null;
-    try {
-        const res = await fetch(`/api/stream/state/${state.sessionToken}`);
-        if (!res.ok) return null;
-        return await res.json();
+        return Array.isArray(data) ? data : null;
     } catch (e) {
-        console.error("[Network] Hub State Fetch Error", e);
         return null;
     }
 }
 
-export function reportStatus(trackId, isPlaying, currentTime, duration) {
-    if (!state.sessionToken) return;
-    fetch('/api/control/report_status', {
-        method: 'POST',
-        keepalive: true, 
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            token: state.sessionToken,
-            file_unique_id: trackId,
-            is_playing: isPlaying,
-            current_time: currentTime,
-            duration: duration || 0,
-            client_id: state.clientId
-        })
-    }).catch(() => {});
+export async function fetchHubState() {
+    try {
+        const res = await fetch(`/api/stream/state/${state.sessionToken}`, { cache: 'no-store' });
+        return res.ok ? await res.json() : null;
+    } catch (e) {
+        return null;
+    }
 }
 
-export function markAsPlayed(trackId) {
-    fetch('/api/control/mark_played', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ token: state.sessionToken, file_unique_id: trackId })
-    }).catch(() => {});
+async function post(path, body) {
+    try {
+        const res = await fetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: state.sessionToken, ...body })
+        });
+        return res.ok ? await res.json() : null;
+    } catch (e) {
+        return null;
+    }
 }
+
+export const reportReady = () => post('/api/playback/ready', {});
+export const reportLength = (itemId, seconds) => post('/api/playback/length', { item_id: itemId, seconds });
 
 // ==========================================
 // 🧠 Smart Network Awareness & Pre-fetching
